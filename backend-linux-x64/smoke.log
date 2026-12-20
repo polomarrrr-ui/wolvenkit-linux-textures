@@ -1,0 +1,23 @@
+ok   loaded /home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/smoke-bin/lib/DirectXTexNetImpl.dll
+ok   IsCompressed
+ok   BitsPerPixel
+ok   MakeSRGB
+ok   GenerateMipMaps -> 9 levels
+ok   FlipRotate vertical
+ok   BC1_UNORM: compress 60 ms, DDS 22012 B, round trip MSE 47901.62 (8-bit units^2), decompressed as R8G8B8A8_UNORM
+ok   BC3_UNORM: compress 63 ms, DDS 43876 B, round trip MSE 7.06 (8-bit units^2), decompressed as R8G8B8A8_UNORM
+ok   BC4_UNORM: compress 69 ms, DDS 22012 B, round trip MSE 0.25 (8-bit units^2), decompressed as R8_UNORM
+ok   BC5_UNORM: compress 47 ms, DDS 43876 B, round trip MSE 0.49 (8-bit units^2), decompressed as R8G8_UNORM
+ok   BC7_UNORM: compress 9868 ms, DDS 43876 B, round trip MSE 3.02 (8-bit units^2), decompressed as R8G8B8A8_UNORM
+ok   PNG: 851 B, reloaded as B8G8R8A8_UNORM, MSE vs source 0.000
+ok   BMP: 131210 B, reloaded as B8G8R8A8_UNORM, MSE vs source 0.000
+ok   TIFF: 131377 B, reloaded as R8G8B8A8_UNORM, MSE vs source 0.000
+ok   JPEG: 7712 B, reloaded as R8G8B8A8_UNORM, MSE vs source 1625.165
+ok   TGA round trip, R8G8B8A8_UNORM
+ok   float16 -> PNG -> R16G16B16A16_UNORM
+ok   sRGB PNG reloads as B8G8R8A8_UNORM_SRGB
+ok   linear RGBA PNG reloads as B8G8R8A8_UNORM
+ok   BC6H compress 3643 ms + decompress
+ok   InitializeTemporary + Convert
+ok   bad DDS throws COMException
+ALL OK
