@@ -34,13 +34,11 @@ target_link_libraries(DirectXTexNetNative PRIVATE DirectXTex TIFF::TIFF PNG::PNG
 # self-contained: static C++ runtime and OpenMP, export only dxtn_*
 target_link_options(DirectXTexNetNative PRIVATE -Wl,--as-needed -static-libstdc++ -static-libgcc
   -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map -Wl,-z,defs)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  # static OpenMP runtime: link libgomp.a by full path AFTER DirectXTex; --as-needed (above) then drops the driver's -lgomp
+# OpenMP runtime: libgomp.so.1 stays a runtime dependency (distro libgomp.a is usually not PIC: TLS relocations).
+# RPATH $ORIGIN lets a libgomp.so.1 shipped beside this library be used where the system has none.
+set_target_properties(DirectXTexNetNative PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+option(DXTN_STATIC_GOMP "Try to link libgomp.a (only if your toolchain's libgomp.a is PIC)" OFF)
+if(DXTN_STATIC_GOMP AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libgomp.a OUTPUT_VARIABLE GOMP_A OUTPUT_STRIP_TRAILING_WHITESPACE)
-  if(EXISTS "${GOMP_A}" AND NOT DXTN_SHARED_GOMP)
-    message(STATUS "static libgomp: ${GOMP_A}")
-    target_link_libraries(DirectXTexNetNative PRIVATE "${GOMP_A}")
-  else()
-    message(STATUS "libgomp.a not found or DXTN_SHARED_GOMP=ON: libgomp.so.1 stays a runtime dependency")
-  endif()
+  target_link_libraries(DirectXTexNetNative PRIVATE "${GOMP_A}")
 endif()

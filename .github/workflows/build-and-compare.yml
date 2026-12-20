@@ -31,11 +31,14 @@ jobs:
           cmake --build nb
           strip --strip-unneeded nb/libDirectXTexNetNative.so
           mkdir -p out && cp nb/libDirectXTexNetNative.so out/
+          cp -L "$(gcc -print-file-name=libgomp.so.1)" out/libgomp.so.1 || cp -L /usr/lib64/libgomp.so.1 out/
       - name: Inspect
         run: |
           cd out
           readelf -d libDirectXTexNetNative.so | grep NEEDED | tee needed.txt
+          readelf -d libDirectXTexNetNative.so | grep -i 'rpath\|runpath'
           objdump -T libDirectXTexNetNative.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee glibc-max.txt
+          objdump -T libgomp.so.1 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee glibc-max-gomp.txt
           objdump -T libDirectXTexNetNative.so | grep -c ' dxtn_' | tee exports-count.txt
           md5sum libDirectXTexNetNative.so | tee md5.txt
       - uses: actions/upload-artifact@v4
@@ -57,6 +60,7 @@ jobs:
           mkdir -p smoke-bin/lib
           cp impl/DirectXTexNetImpl.dll smoke-bin/lib/
           cp native-out/libDirectXTexNetNative.so smoke-bin/lib/
+          ldd smoke-bin/lib/libDirectXTexNetNative.so
           md5sum impl/DirectXTexNetImpl.dll | tee impl/md5.txt
       - name: Smoke test (glibc 2.35 runner)
         run: dotnet smoke-bin/smoke.dll smoke-out | tee smoke.log; grep -q "ALL OK" smoke.log

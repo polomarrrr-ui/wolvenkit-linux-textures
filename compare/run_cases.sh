@@ -40,7 +40,8 @@ for line in $CASES; do
   [ -f "$x" ] || { printf '%s\tnoxbm\t-\t-\n' "$c" >> "$TSV"; continue; }
   for e in png tga dds; do
     o="$RES/export/$c/$e"; mkdir -p "$o"; cp "$x" "$o/"
-    run "$c" "export_$e" "$CLI" export "$(abs "$o/$(basename "$x")")" -o "$(abs "$o")" --uext $e
+    # the CLI refuses ANY export without --gamepath while MeshExportArgs.withMaterials is on (its default)
+    MeshExportArgs__withMaterials=false run "$c" "export_$e" "$CLI" export "$(abs "$o/$(basename "$x")")" -o "$(abs "$o")" --uext $e
   done
 done
 echo "done: $TSV"; cat "$TSV"
