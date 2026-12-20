@@ -258,9 +258,25 @@ DXTN_API int32_t dxtn_resize(const dxtn_image* imgs, uint64_t n, const dxtn_meta
     return Out(hr, std::move(s), out);
 }
 
+// TEX_FILTER_FORCE_WIC: on Windows DirectXTex converts through a WIC format converter. WIC is colour-space agnostic between
+// integer formats (R8G8B8A8_UNORM <-> R8G8B8A8_UNORM_SRGB keeps the values) and treats float as linear scRGB and integer as
+// sRGB (float <-> integer applies the sRGB curve). DirectXTex's own converter instead converts UNORM <-> UNORM_SRGB, so
+// WolvenKit's gamma step (SaveToXBM: Convert(MakeSRGB(fmt), FORCE_WIC)) brightened sRGB textures on Linux only.
+static uint32_t EmulateWicConvertFlags(DXGI_FORMAT src, DXGI_FORMAT dst, uint32_t filter)
+{
+    if (!(filter & TEX_FILTER_FORCE_WIC)) return filter;
+    filter &= ~static_cast<uint32_t>(TEX_FILTER_FORCE_WIC | TEX_FILTER_SRGB);
+    const bool fs = FormatDataType(src) == FORMAT_TYPE_FLOAT, fd = FormatDataType(dst) == FORMAT_TYPE_FLOAT;
+    if (!fs && !fd) filter |= TEX_FILTER_SRGB;            // both treated alike: no curve
+    else if (fs && !fd) filter |= TEX_FILTER_SRGB_OUT;    // scRGB -> sRGB integer
+    else if (!fs && fd) filter |= TEX_FILTER_SRGB_IN;     // sRGB integer -> scRGB
+    return filter;
+}
+
 DXTN_API int32_t dxtn_convert(const dxtn_image* imgs, uint64_t n, const dxtn_meta* meta, int32_t single, int32_t fmt, uint32_t filter, float threshold, void** out)
 {
     IMGS(imgs, n); ScratchImage s;
+    if (n > 0) filter = EmulateWicConvertFlags(_p[0].format, static_cast<DXGI_FORMAT>(fmt), filter);
     HRESULT hr = single ? Convert(_p[0], static_cast<DXGI_FORMAT>(fmt), static_cast<TEX_FILTER_FLAGS>(filter), threshold, s)
                         : Convert(_p, static_cast<size_t>(n), ToMeta(meta), static_cast<DXGI_FORMAT>(fmt), static_cast<TEX_FILTER_FLAGS>(filter), threshold, s);
     return Out(hr, std::move(s), out);

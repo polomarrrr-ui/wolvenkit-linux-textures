@@ -150,10 +150,10 @@ namespace
     }
 
     // Converts one image to "target" with DirectXTex (keeps the scratch alive in "hold").
-    HRESULT ConvTo(const Image& src, DXGI_FORMAT target, ScratchImage& hold, const Image*& out)
+    HRESULT ConvTo(const Image& src, DXGI_FORMAT target, ScratchImage& hold, const Image*& out, bool srgbOut = false)
     {
         if (src.format == target) { out = &src; return S_OK; }
-        HRESULT hr = Convert(src, target, TEX_FILTER_DEFAULT, TEX_THRESHOLD_DEFAULT, hold);
+        HRESULT hr = Convert(src, target, srgbOut ? TEX_FILTER_SRGB_OUT : TEX_FILTER_DEFAULT, TEX_THRESHOLD_DEFAULT, hold);
         if (FAILED(hr)) return hr;
         out = hold.GetImage(0, 0, 0);
         return S_OK;
@@ -262,7 +262,8 @@ namespace
         switch (k)
         {
         case Kind::Mono: case Kind::Gray8: hr = ConvTo(src, DXGI_FORMAT_R8_UNORM, hold, im); ct = PNG_COLOR_TYPE_GRAY; bd = 8; break;
-        case Kind::Gray16: case Kind::GrayFloat: hr = ConvTo(src, DXGI_FORMAT_R16_UNORM, hold, im); ct = PNG_COLOR_TYPE_GRAY; bd = 16; swap16 = true; break;
+        case Kind::Gray16: hr = ConvTo(src, DXGI_FORMAT_R16_UNORM, hold, im); ct = PNG_COLOR_TYPE_GRAY; bd = 16; swap16 = true; break;
+        case Kind::GrayFloat: hr = ConvTo(src, DXGI_FORMAT_R16_UNORM, hold, im, true); ct = PNG_COLOR_TYPE_GRAY; bd = 16; swap16 = true; break;
         case Kind::RGB8: case Kind::RGB565:
             hr = ConvTo(src, src.format == DXGI_FORMAT_B5G6R5_UNORM ? DXGI_FORMAT_B8G8R8X8_UNORM : src.format, hold, im);
             ct = PNG_COLOR_TYPE_RGB; bd = 8; bgr = true; stripX = true; break;
@@ -270,10 +271,13 @@ namespace
             if (src.format == DXGI_FORMAT_B8G8R8A8_UNORM || src.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) { im = &src; bgr = true; }
             else hr = ConvTo(src, IsSRGB(src.format) ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM, hold, im);
             ct = PNG_COLOR_TYPE_RGBA; bd = 8; break;
-        case Kind::RGBA16: case Kind::RGBA1010102: case Kind::RGBAFloat:
+        case Kind::RGBA16: case Kind::RGBA1010102:
             hr = ConvTo(src, DXGI_FORMAT_R16G16B16A16_UNORM, hold, im); ct = PNG_COLOR_TYPE_RGBA; bd = 16; swap16 = true; break;
+        // float (scRGB, linear) -> 64bppRGBA goes through the sRGB curve, as WIC's converter does (checked against Windows)
+        case Kind::RGBAFloat:
+            hr = ConvTo(src, DXGI_FORMAT_R16G16B16A16_UNORM, hold, im, true); ct = PNG_COLOR_TYPE_RGBA; bd = 16; swap16 = true; break;
         case Kind::RGBFloat:
-            hr = ConvTo(src, DXGI_FORMAT_R16G16B16A16_UNORM, hold, im); ct = PNG_COLOR_TYPE_RGB; bd = 16; swap16 = true; stripX = true; break;
+            hr = ConvTo(src, DXGI_FORMAT_R16G16B16A16_UNORM, hold, im, true); ct = PNG_COLOR_TYPE_RGB; bd = 16; swap16 = true; stripX = true; break;
         default: return E_NOTSUP;
         }
         if (FAILED(hr)) return hr;
@@ -286,8 +290,10 @@ namespace
         png_set_write_fn(st, &mw, PngWriteFn, PngFlushFn);
         png_set_IHDR(st, info, static_cast<png_uint_32>(im->width), static_cast<png_uint_32>(im->height), bd, ct,
                      PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-        if (srgb) png_set_sRGB(st, info, PNG_sRGB_INTENT_PERCEPTUAL);
+        // chunks as Windows writes them (WIC PNG encoder + DirectXTex): sRGB + gAMA 0.45455, or gAMA 1.0; pHYs 72 dpi
+        if (srgb) { png_set_sRGB(st, info, PNG_sRGB_INTENT_PERCEPTUAL); png_set_gAMA_fixed(st, info, 45455); }
         else png_set_gAMA_fixed(st, info, 100000);                 // gamma 1.0, as DirectXTex writes for linear data
+        png_set_pHYs(st, info, 2834, 2834, PNG_RESOLUTION_METER);
         png_text txt{}; txt.compression = PNG_TEXT_COMPRESSION_NONE;
         txt.key = const_cast<char*>("Software"); txt.text = const_cast<char*>("DirectXTex");
         png_set_text(st, info, &txt, 1);
