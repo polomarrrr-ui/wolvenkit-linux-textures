@@ -20,6 +20,11 @@ set(ZLIB_USE_STATIC_LIBS ON)
 find_package(ZLIB REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+# libtiff's CMake package links CMath::CMath, which only its own FindCMath creates
+if(NOT TARGET CMath::CMath)
+  add_library(CMath::CMath INTERFACE IMPORTED)
+  set_target_properties(CMath::CMath PROPERTIES INTERFACE_LINK_LIBRARIES m)
+endif()
 find_package(TIFF REQUIRED)
 find_package(OpenMP REQUIRED)
 

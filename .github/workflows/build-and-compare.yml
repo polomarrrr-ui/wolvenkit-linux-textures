@@ -117,7 +117,7 @@ jobs:
         run: |
           gh release download $WK_TAG -R WolvenKit/WolvenKit -p 'WolvenKit.Console-*.zip' -D wkzip
           md5sum wkzip/*.zip
-          unzip -q wkzip/*.zip -d cli
+          python -m zipfile -e wkzip/*.zip cli
           ls cli | head -30
       - name: Cases
         shell: bash
