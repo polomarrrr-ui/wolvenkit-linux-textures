@@ -62,8 +62,8 @@ jobs:
         run: dotnet smoke-bin/smoke.dll smoke-out | tee smoke.log; grep -q "ALL OK" smoke.log
       - name: Independent check (Pillow + texture2ddecoder)
         run: |
-          pip install -q pillow numpy texture2ddecoder
-          python3 -I tests/indep/check_outputs.py smoke-out | tee indep.log; grep -q "ALL OK" indep.log
+          python3 -m venv venv && venv/bin/pip install -q pillow numpy texture2ddecoder
+          venv/bin/python -I tests/indep/check_outputs.py smoke-out | tee indep.log; grep -q "ALL OK" indep.log
       - uses: actions/upload-artifact@v4
         with:
           name: backend-linux-x64
@@ -96,9 +96,10 @@ jobs:
           ls -la cli/lib
       - name: Cases
         run: |
-          pip install -q pillow numpy
-          python3 -I compare/make_synthetic.py in
+          python3 -m venv venv && venv/bin/pip install -q pillow numpy
+          venv/bin/python -I compare/make_synthetic.py in
           bash compare/run_cases.sh "$PWD/cli/WolvenKit.CLI" in results-linux
+          for f in results-linux/logs/bc7_*.log results-linux/logs/bc6h_import.log; do echo "== $f"; tail -n 40 "$f"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-linux, path: results-linux/ }
@@ -125,6 +126,8 @@ jobs:
           pip install -q pillow numpy
           python -I compare/make_synthetic.py in
           bash compare/run_cases.sh "$(find "$PWD/cli" -name WolvenKit.CLI.exe | head -1)" in results-windows
+          for f in results-windows/logs/bc7_*.log results-windows/logs/bc6h_import.log; do echo "== $f"; tail -n 40 "$f"; done
+          find results-windows -type f | head -80
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: results-windows/ }
@@ -139,8 +142,18 @@ jobs:
         with: { path: art }
       - name: Compare
         run: |
-          pip install -q pillow numpy texture2ddecoder
-          python3 -I compare/compare.py art/results-linux art/results-windows linux windows | tee compare.md
+          python3 -m venv venv && venv/bin/pip install -q pillow numpy texture2ddecoder
+          venv/bin/python -I compare/compare.py art/results-linux art/results-windows linux windows | tee compare.md
           cat compare.md >> $GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with: { name: compare, path: compare.md }
+      - name: Publish everything to branch ci-results/<run number> (artifact downloads are blocked where the thread runs)
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          B=ci-results/${{ github.run_number }}
+          mkdir -p pub && cp -r art/* pub/ 2>/dev/null; cp compare.md pub/ 2>/dev/null || true
+          cd pub && git init -q -b "$B" && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm "CI results run ${{ github.run_number }} (${{ github.sha }})"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "$B"
+permissions:
+  contents: write
