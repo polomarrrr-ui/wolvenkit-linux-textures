@@ -1,0 +1,127 @@
+diff --git a/WolvenKit.Common/DDS/Texconv.cs b/WolvenKit.Common/DDS/Texconv.cs
+index 4d6d07e1..3b19d668 100644
+--- a/WolvenKit.Common/DDS/Texconv.cs
++++ b/WolvenKit.Common/DDS/Texconv.cs
+@@ -12,9 +12,27 @@ namespace WolvenKit.Common.DDS
+ {
+     public static class Texconv
+     {
++        private static readonly Lazy<bool> s_isAvailable = new(() =>
++        {
++            try
++            {
++                return TexHelper.Instance != null;
++            }
++            catch (Exception)
++            {
++                return false;
++            }
++        });
++
++        /// <summary>
++        /// True when a DirectXTexNet implementation could be loaded: always on Windows, and on Linux/macOS when
++        /// lib/DirectXTexNetImpl.dll is the managed build that calls DirectXTex through libDirectXTexNetNative.
++        /// </summary>
++        public static bool IsAvailable => s_isAvailable.Value;
++
+         public static DDSMetadata GetMetadataFromTGAFile(string path)
+         {
+-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (IsAvailable)
+             {
+                 var md = TexHelper.Instance.GetMetadataFromTGAFile(path);
+                 var bpp = TexHelper.Instance.BitsPerPixel(md.Format);
+@@ -32,7 +50,7 @@ namespace WolvenKit.Common.DDS
+ 
+         public static DDSMetadata GetMetadataFromDDSFile(string path)
+         {
+-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (IsAvailable)
+             {
+                 var md = TexHelper.Instance.GetMetadataFromDDSFile(path, DDS_FLAGS.NONE);
+                 var bpp = TexHelper.Instance.BitsPerPixel(md.Format);
+@@ -46,7 +64,7 @@ namespace WolvenKit.Common.DDS
+ 
+         public static unsafe DDSMetadata GetMetadataFromDDSMemory(byte[] buffer)
+         {
+-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (IsAvailable)
+             {
+                 fixed (byte* pIn = buffer)
+                 {
+@@ -63,7 +81,7 @@ namespace WolvenKit.Common.DDS
+ 
+         public static int ComputeRowPitch(int width, int height, DXGI_FORMAT format)
+         {
+-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (IsAvailable)
+             {
+                 TexHelper.Instance.ComputePitch((DirectXTexNet.DXGI_FORMAT)format, width, height, out var rowPitch, out _, CP_FLAGS.NONE);
+                 return (int)rowPitch;
+@@ -76,7 +94,7 @@ namespace WolvenKit.Common.DDS
+ 
+         public static int ComputeSlicePitch(int width, int height, DXGI_FORMAT format)
+         {
+-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (IsAvailable)
+             {
+                 TexHelper.Instance.ComputePitch((DirectXTexNet.DXGI_FORMAT)format, width, height, out _, out var slicePitch, CP_FLAGS.NONE);
+                 return (int)slicePitch;
+@@ -137,7 +155,7 @@ namespace WolvenKit.Common.DDS
+         }
+         public static bool ConvertFromDdsAndSave(Stream ms, string outfilename, TexconvNative.ESaveFileTypes filetype, bool vflip, DXGI_FORMAT decompressedFormat = DXGI_FORMAT.DXGI_FORMAT_UNKNOWN)
+         {
+-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (!IsAvailable)
+             {
+                 throw new NotImplementedException();
+             }
+@@ -220,7 +238,7 @@ namespace WolvenKit.Common.DDS
+         /// </summary>
+         public static byte[] ConvertFromDds(Stream stream, EUncookExtension textureType)
+         {
+-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (!IsAvailable)
+             {
+                 throw new NotImplementedException();
+             }
+@@ -280,7 +298,7 @@ namespace WolvenKit.Common.DDS
+         /// </summary>
+         public static byte[] ConvertToDds(Stream stream, EUncookExtension inExtension, DXGI_FORMAT? outFormat = null, bool vflip = false, bool hflip = false)
+         {
+-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (!IsAvailable)
+             {
+                 throw new NotImplementedException();
+             }
+diff --git a/WolvenKit.Common/RED4/RedImage.cs b/WolvenKit.Common/RED4/RedImage.cs
+index 61d9b226..2a5022f3 100644
+--- a/WolvenKit.Common/RED4/RedImage.cs
++++ b/WolvenKit.Common/RED4/RedImage.cs
+@@ -126,6 +126,13 @@ public partial class RedImage : IDisposable
+             return null;
+         }
+ 
++        if (!OperatingSystem.IsWindows())
++        {
++            // No Direct3D 11 outside Windows: BC6H/BC7 are compressed on the CPU (DirectXTex, all threads).
++            s_deviceNotSupported = true;
++            return null;
++        }
++
+         if (s_device != null && s_device.DeviceRemovedReason != 0)
+         {
+             LoggerService?.Warning($"Error while getting GPU instance. Reason: {s_device.DeviceRemovedReason}. Retrying...");
+diff --git a/WolvenKit.Modkit/RED4/Uncook.cs b/WolvenKit.Modkit/RED4/Uncook.cs
+index 92b31293..4e6793f2 100644
+--- a/WolvenKit.Modkit/RED4/Uncook.cs
++++ b/WolvenKit.Modkit/RED4/Uncook.cs
+@@ -823,7 +823,7 @@ namespace WolvenKit.Modkit.RED4
+ 
+         private bool UncookInkAtlas(inkTextureAtlas inkTextureAtlas, FileInfo outFile)
+         {
+-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
++            if (!Texconv.IsAvailable)
+             {
+                 return false;
+             }

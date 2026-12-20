@@ -1,0 +1,4 @@
+{
+  global: dxtn_*;
+  local: *;
+};

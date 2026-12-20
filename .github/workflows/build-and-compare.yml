@@ -1,0 +1,146 @@
+name: build-and-compare
+# Builds the Linux DirectXTexNet backend on an old glibc (manylinux_2_28 = glibc 2.28), tests it, builds a Linux
+# WolvenKit CLI from the clean 10.0.0-beta.1 tag + patches/0010 with that backend, and runs the same synthetic texture
+# cases there and with the OFFICIAL Windows WolvenKit CLI. Synthetic textures only: no game files anywhere.
+on:
+  push:
+  workflow_dispatch:
+env:
+  WK_TAG: 10.0.0-beta.1
+  DXTEX_REF: 95231b6
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          /opt/python/cp312-cp312/bin/pip install -q cmake ninja
+          echo /opt/python/cp312-cp312/bin >> $GITHUB_PATH
+          gcc --version | head -1; ldd --version | head -1
+      - name: Dependencies
+        run: bash native/build_deps.sh /tmp/dxdeps /tmp/deps
+      - name: DirectXTex
+        run: |
+          git clone -q https://github.com/microsoft/DirectXTex.git /tmp/DirectXTex
+          git -C /tmp/DirectXTex checkout -q $DXTEX_REF
+      - name: Build
+        run: |
+          cmake -S native -B nb -G Ninja -DCMAKE_BUILD_TYPE=Release -DDXTEX_DIR=/tmp/DirectXTex -DCMAKE_PREFIX_PATH="/tmp/deps;/tmp/dxdeps"
+          cmake --build nb
+          strip --strip-unneeded nb/libDirectXTexNetNative.so
+          mkdir -p out && cp nb/libDirectXTexNetNative.so out/
+      - name: Inspect
+        run: |
+          cd out
+          readelf -d libDirectXTexNetNative.so | grep NEEDED | tee needed.txt
+          objdump -T libDirectXTexNetNative.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee glibc-max.txt
+          objdump -T libDirectXTexNetNative.so | grep -c ' dxtn_' | tee exports-count.txt
+          md5sum libDirectXTexNetNative.so | tee md5.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: native-linux-x64, path: out/ }
+
+  managed-and-smoke:
+    needs: native
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - uses: actions/download-artifact@v4
+        with: { name: native-linux-x64, path: native-out }
+      - name: Build managed impl + smoke test
+        run: |
+          dotnet build managed/DirectXTexNetImpl.Linux -c Release -o impl
+          dotnet build tests/smoke -c Release -o smoke-bin
+          mkdir -p smoke-bin/lib
+          cp impl/DirectXTexNetImpl.dll smoke-bin/lib/
+          cp native-out/libDirectXTexNetNative.so smoke-bin/lib/
+          md5sum impl/DirectXTexNetImpl.dll | tee impl/md5.txt
+      - name: Smoke test (glibc 2.35 runner)
+        run: dotnet smoke-bin/smoke.dll smoke-out | tee smoke.log; grep -q "ALL OK" smoke.log
+      - name: Independent check (Pillow + texture2ddecoder)
+        run: |
+          pip install -q pillow numpy texture2ddecoder
+          python3 -I tests/indep/check_outputs.py smoke-out | tee indep.log; grep -q "ALL OK" indep.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-linux-x64
+          path: |
+            impl/DirectXTexNetImpl.dll
+            impl/md5.txt
+            native-out/
+            smoke.log
+            indep.log
+
+  linux-cli:
+    needs: managed-and-smoke
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - uses: actions/download-artifact@v4
+        with: { name: backend-linux-x64, path: backend }
+      - name: WolvenKit tag + patch 0010
+        run: |
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch $WK_TAG https://github.com/WolvenKit/WolvenKit.git wk
+          git -C wk apply --whitespace=nowarn ../patches/0010-textures-on-linux.patch
+          git -C wk diff --stat
+      - name: Publish Linux CLI (same command as WolvenKit's create-artifacts.yml)
+        run: |
+          dotnet publish wk/WolvenKit.CLI/WolvenKit.CLI.csproj -o cli -r linux-x64 -c Release --no-self-contained -p:DebugType=None -p:DebugSymbols=false
+          cp backend/impl/DirectXTexNetImpl.dll cli/lib/DirectXTexNetImpl.dll
+          cp backend/native-out/libDirectXTexNetNative.so cli/lib/
+          ls -la cli/lib
+      - name: Cases
+        run: |
+          pip install -q pillow numpy
+          python3 -I compare/make_synthetic.py in
+          bash compare/run_cases.sh "$PWD/cli/WolvenKit.CLI" in results-linux
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results-linux, path: results-linux/ }
+
+  windows-official:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Official WolvenKit CLI
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download $WK_TAG -R WolvenKit/WolvenKit -p 'WolvenKit.Console-*.zip' -D wkzip
+          md5sum wkzip/*.zip
+          unzip -q wkzip/*.zip -d cli
+          ls cli | head -30
+      - name: Cases
+        shell: bash
+        run: |
+          pip install -q pillow numpy
+          python -I compare/make_synthetic.py in
+          bash compare/run_cases.sh "$(find "$PWD/cli" -name WolvenKit.CLI.exe | head -1)" in results-windows
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results-windows, path: results-windows/ }
+
+  compare:
+    needs: [linux-cli, windows-official]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: art }
+      - name: Compare
+        run: |
+          pip install -q pillow numpy texture2ddecoder
+          python3 -I compare/compare.py art/results-linux art/results-windows linux windows | tee compare.md
+          cat compare.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with: { name: compare, path: compare.md }

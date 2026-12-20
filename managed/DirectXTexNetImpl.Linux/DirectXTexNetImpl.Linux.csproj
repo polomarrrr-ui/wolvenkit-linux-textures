@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Managed Linux implementation of DirectXTexNet 1.0.3 (the version WolvenKit ships).
+       Built as "DirectXTexNetImpl.dll" so DirectXTexNet's own loader (TexHelper static ctor, lib/ probe) picks it up. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>DirectXTexNetImpl</AssemblyName>
+    <RootNamespace>DirectXTexNet</RootNamespace>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>1.0.3.1</Version>
+    <Description>Linux implementation of DirectXTexNet (DirectXTex via libDirectXTexNetNative.so)</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="DirectXTexNet">
+      <HintPath>ref/DirectXTexNet.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

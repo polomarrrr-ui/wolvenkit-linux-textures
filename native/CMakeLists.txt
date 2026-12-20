@@ -1,0 +1,34 @@
+cmake_minimum_required(VERSION 3.20)
+project(DirectXTexNetNative CXX C)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+# DXTEX_DIR: DirectXTex source tree; dependencies (DirectXMath, DirectX-Headers, sal.h, zlib, libpng, libjpeg-turbo, libtiff)
+# installed as static PIC libraries in CMAKE_PREFIX_PATH (see build_deps.sh).
+set(DXTEX_DIR "" CACHE PATH "DirectXTex source")
+set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+set(BUILD_DX11 OFF CACHE BOOL "" FORCE)
+set(BUILD_DX12 OFF CACHE BOOL "" FORCE)
+set(BC_USE_OPENMP ON CACHE BOOL "" FORCE)
+add_subdirectory(${DXTEX_DIR} dxtex EXCLUDE_FROM_ALL)
+
+set(ZLIB_USE_STATIC_LIBS ON)
+find_package(ZLIB REQUIRED)
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(TIFF REQUIRED)
+find_package(OpenMP REQUIRED)
+
+add_library(DirectXTexNetNative SHARED dxtn_shim.cpp dxtn_wic.cpp)
+target_include_directories(DirectXTexNetNative PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(DirectXTexNetNative PRIVATE DirectXTex TIFF::TIFF PNG::PNG JPEG::JPEG ZLIB::ZLIB)
+# self-contained: static C++ runtime and OpenMP, export only dxtn_*
+target_link_options(DirectXTexNetNative PRIVATE -Wl,--as-needed -static-libstdc++ -static-libgcc
+  -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map -Wl,-z,defs)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(DirectXTexNetNative PRIVATE -fopenmp -Wl,-Bstatic -lgomp -Wl,-Bdynamic)
+endif()
