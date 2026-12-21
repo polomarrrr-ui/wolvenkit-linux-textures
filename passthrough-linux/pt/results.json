@@ -1,0 +1,232 @@
+[
+ {
+  "case": "bc1",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc1_etcpak.dds\": kept the DDS blocks (BC1_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.9,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc1_srgb_dds_linear_settings",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc1srgb_etcpak.dds\": kept the DDS blocks (BC1_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc1_wide_256x64",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc1_wide_etcpak.dds\": kept the DDS blocks (BC1_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.3,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc3_linear",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc3_etcpak.dds\": kept the DDS blocks (BC3_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.4,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc4",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc4_etcpak.dds\": kept the DDS blocks (BC4_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc5",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc5_etcpak.dds\": kept the DDS blocks (BC5_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "bc7_etcpak",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc7_etcpak.dds\": kept the DDS blocks (BC7_UNORM, 9 mip levels, flipped, 1 of 5463 BC7 blocks re-encoded (no flipped partition shape)).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 0,
+  "ok": true
+ },
+ {
+  "case": "bc7srgb_etcpak",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc7srgb_etcpak.dds\": kept the DDS blocks (BC7_UNORM_SRGB, 9 mip levels, flipped, 1 of 5463 BC7 blocks re-encoded (no flipped partition shape)).",
+  "seconds": 5.6,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 0,
+  "ok": true
+ },
+ {
+  "case": "bc7_dxtex",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc7_dxtex.dds\": kept the DDS blocks (BC7_UNORM, 9 mip levels, flipped, 2 of 5463 BC7 blocks re-encoded (no flipped partition shape)).",
+  "seconds": 5.6,
+  "blocks_differing": 2,
+  "max_diff_in_them": 18,
+  "max_diff_vs_independent_decoder": 18,
+  "ok": true
+ },
+ {
+  "case": "bc7_dxtex_preflipped",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc7_dxtex_preflipped.dds\": kept the DDS blocks (BC7_UNORM, 9 mip levels, source already flipped).",
+  "seconds": 5.3,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 0,
+  "ok": true
+ },
+ {
+  "case": "bc7_nomips_genmips_off",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc7_nomips_etcpak.dds\": kept the DDS blocks (BC7_UNORM, 1 mip levels, flipped losslessly).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 0,
+  "ok": true
+ },
+ {
+  "case": "bc6h_preflipped",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc6h_preflipped.dds\": kept the DDS blocks (BC6H_UF16, 9 mip levels, source already flipped).",
+  "seconds": 5.4,
+  "mips_exported": 9,
+  "top_rows_red": true,
+  "ok": true
+ },
+ {
+  "case": "bc3_dxtalpha_premultiplied_dds",
+  "exit": 0,
+  "kept": true,
+  "expect": "kept",
+  "msg": "\"bc3_pm.dds\": kept the DDS blocks (BC3_UNORM, 9 mip levels, flipped losslessly).",
+  "seconds": 5.5,
+  "blocks_differing": 0,
+  "max_diff_in_them": 0,
+  "max_diff_vs_independent_decoder": 1,
+  "ok": true
+ },
+ {
+  "case": "fallback_bc6h_not_preflipped",
+  "exit": 0,
+  "kept": false,
+  "expect": "reencode",
+  "msg": "\"bc6h.dds\": re-encoding the DDS (BC6H_UF16 blocks can't be flipped in place: flip the source before compressing and set DdsIsFlipped).",
+  "seconds": 11.5,
+  "ok": true
+ },
+ {
+  "case": "fallback_bc1_dds_bc7_settings",
+  "exit": 0,
+  "kept": false,
+  "expect": "reencode",
+  "msg": "\"bc1_etcpak.dds\": re-encoding the DDS (the DDS is BC1_UNORM, the import settings ask for BC7_UNORM).",
+  "seconds": 14.0,
+  "ok": true
+ },
+ {
+  "case": "fallback_nomips_genmips_on",
+  "exit": 0,
+  "kept": false,
+  "expect": "reencode",
+  "msg": "\"bc7_nomips_etcpak.dds\": re-encoding the DDS (the DDS has no mipmaps and Generate mipMaps is on).",
+  "seconds": 26.2,
+  "ok": true
+ },
+ {
+  "case": "fallback_dxtalpha_not_pm",
+  "exit": 0,
+  "kept": false,
+  "expect": "reencode",
+  "msg": "\"bc3_etcpak.dds\": re-encoding the DDS (the settings premultiply alpha and the DDS isn't marked premultiplied (DX10 alpha mode)).",
+  "seconds": 5.4,
+  "ok": true
+ },
+ {
+  "case": "fallback_height12_mip6",
+  "exit": 0,
+  "kept": false,
+  "expect": "reencode",
+  "msg": "\"bc1_h12_etcpak.dds\": re-encoding the DDS (mip 1 height 6 isn't a multiple of 4: flip the source and set DdsIsFlipped).",
+  "seconds": 5.5,
+  "ok": true
+ },
+ {
+  "case": "off_bc7_dds",
+  "ok": true,
+  "identical_to_unpatched": true,
+  "seconds": 26.2
+ },
+ {
+  "case": "off_bc1_dds",
+  "ok": true,
+  "identical_to_unpatched": true,
+  "seconds": 5.4
+ },
+ {
+  "case": "off_png_bc1",
+  "ok": true,
+  "identical_to_unpatched": true,
+  "seconds": 5.5
+ },
+ {
+  "case": "off_png_none",
+  "ok": true,
+  "identical_to_unpatched": true,
+  "seconds": 5.4
+ },
+ {
+  "case": "orientation_vs_normal_import",
+  "ok": true,
+  "mean_abs_diff": 0.135,
+  "max_diff": 21
+ }
+]
