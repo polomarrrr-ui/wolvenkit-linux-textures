@@ -5,8 +5,8 @@ set -euo pipefail
 W=${1:?workdir}; PREFIX=${2:?prefix}; mkdir -p "$W" "$PREFIX/include"
 cd "$W"
 clone() { [ -d "$2" ] || git clone -q --depth 1 --branch "$3" "$1" "$2"; }
-clone https://github.com/microsoft/DirectX-Headers.git DirectX-Headers v1.618.2 || clone https://github.com/microsoft/DirectX-Headers.git DirectX-Headers main
-clone https://github.com/microsoft/DirectXMath.git DirectXMath main
+clone https://github.com/microsoft/DirectX-Headers.git DirectX-Headers v1.618.2
+clone https://github.com/microsoft/DirectXMath.git DirectXMath jun2026
 clone https://github.com/madler/zlib.git zlib v1.3.1
 clone https://github.com/pnggroup/libpng.git libpng v1.6.47
 clone https://github.com/libjpeg-turbo/libjpeg-turbo.git libjpeg-turbo 3.1.0

@@ -151,7 +151,7 @@ jobs:
           cat compare.md >> $GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with: { name: compare, path: compare.md }
-      - name: Publish everything to branch ci-results/<run number> (artifact downloads are blocked where the thread runs)
+      - name: Publish everything to branch ci-results/<run number> (results kept as a git branch)
         if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
