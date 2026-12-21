@@ -1,0 +1,14 @@
+ok   grad.png: Pillow decode (256, 128) RGBA, identical to source = True
+ok   grad.bmp: Pillow decode (256, 128) RGBA, identical to source = True
+ok   grad.tiff: Pillow decode (256, 128) RGBA, identical to source = True
+ok   grad.tga: Pillow decode (256, 128) RGBA, identical to source = True
+ok   grad.jpg: Pillow decode RGB, mean abs err 11.37
+ok   grad_srgb.png chunks: ['Software', 'dpi', 'gamma', 'srgb']
+ok   grad.png gamma chunk: 1.0 software=DirectXTex
+ok   grad_f16.png mode RGBA (Pillow reports 16-bit RGBA as RGBA)
+ok   BC1_UNORM: DXGI 71, texture2ddecoder mip0 mean abs err vs source 0.937
+ok   BC3_UNORM: DXGI 77, texture2ddecoder mip0 mean abs err vs source 0.842
+ok   BC4_UNORM: DXGI 80, texture2ddecoder mip0 mean abs err vs source 0.270
+ok   BC5_UNORM: DXGI 83, texture2ddecoder mip0 mean abs err vs source 0.260
+ok   BC7_UNORM: DXGI 98, texture2ddecoder mip0 mean abs err vs source 0.521
+ALL OK
