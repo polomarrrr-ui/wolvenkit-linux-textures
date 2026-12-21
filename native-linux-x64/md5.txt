@@ -1,0 +1,1 @@
+72a838014d639c07eb4a14f5b9e85e41  libDirectXTexNetNative.so
