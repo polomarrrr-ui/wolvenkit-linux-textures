@@ -1,0 +1,25 @@
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_QualityColor/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC7_UNORM_SRGB, 10 mip levels, source already flipped).
+  encoder bc7enc_rdo: 0.4 s, total 5.8 s
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_DXTNoAlpha/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC1_UNORM, 10 mip levels, source already flipped).
+  encoder DirectXTex: 0.1 s, total 5.2 s
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_DXTAlpha/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC3_UNORM, 10 mip levels, source already flipped).
+  encoder DirectXTex: 0.1 s, total 5.3 s
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_QualityR/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC4_UNORM, 10 mip levels, source already flipped).
+  encoder DirectXTex: 0.1 s, total 5.2 s
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_Normalmap/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC5_UNORM, 10 mip levels, source already flipped).
+  encoder DirectXTex: 0.1 s, total 5.1 s
+/home/runner/work/wolvenkit-linux-textures/wolvenkit-linux-textures/wout/TCM_HalfHDR_Unsigned/wrap.xbm
+  [ 0: Information ] - "wrap.dds": kept the DDS blocks (BC6H_UF16, 10 mip levels, source already flipped).
+  encoder DirectXTex: 23.6 s, total 28.8 s
+TCM_QualityColor: same xbm settings True, mean |wrapper-normal| 0.3823, max 2.000, (vs upside-down 89.0813) orientation ok True, pixels close True
+TCM_DXTNoAlpha: same xbm settings True, mean |wrapper-normal| 0.0000, max 0.000, (vs upside-down 82.9503) orientation ok True, pixels close True
+TCM_DXTAlpha: same xbm settings True, mean |wrapper-normal| 0.0000, max 0.000, (vs upside-down 54.2683) orientation ok True, pixels close True
+TCM_QualityR: same xbm settings True, mean |wrapper-normal| 0.0000, max 0.000, (vs upside-down 31.8750) orientation ok True, pixels close True
+TCM_Normalmap: same xbm settings True, mean |wrapper-normal| 0.0000, max 0.000, (vs upside-down 81.8750) orientation ok True, pixels close True
+TCM_HalfHDR_Unsigned: same xbm settings True, mean |wrapper-normal| 0.0000, max 0.000, (vs upside-down 0.2860) orientation ok True, pixels close True
+ORIENTATION ALL OK
