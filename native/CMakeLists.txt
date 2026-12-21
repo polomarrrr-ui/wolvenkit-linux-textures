@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+# GCC 16: the downloaded sal.h clashes with GCC's OpenMP header unless PAL_STDCPP_COMPAT is set (found on the PC build, 2026-12-21)
+add_compile_definitions(PAL_STDCPP_COMPAT)
 
 # DXTEX_DIR: DirectXTex source tree; dependencies (DirectXMath, DirectX-Headers, sal.h, zlib, libpng, libjpeg-turbo, libtiff)
 # installed as static PIC libraries in CMAKE_PREFIX_PATH (see build_deps.sh).
