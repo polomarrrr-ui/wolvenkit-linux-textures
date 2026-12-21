@@ -1,0 +1,1047 @@
+diff --git a/WolvenKit.Common/Model/Arguments/ImportArgs.cs b/WolvenKit.Common/Model/Arguments/ImportArgs.cs
+index fcb0c481f..61bf0edbb 100644
+--- a/WolvenKit.Common/Model/Arguments/ImportArgs.cs
++++ b/WolvenKit.Common/Model/Arguments/ImportArgs.cs
+@@ -96,6 +96,17 @@ namespace WolvenKit.Common.Model.Arguments
+         [Description("Should the file be handled as a SRGB file, or is this a data texture (e.g. a normal map)?")]
+         public bool IsGamma { get; set; } = false;
+ 
++        // Local patch 0011 (DDS passthrough)
++        [Category("Image Import Settings")]
++        [Display(Name = "Keep compressed DDS")]
++        [Description("A .dds that is already block-compressed in the format these settings ask for is written as it is, mipmaps included, instead of being decoded and compressed again. The import flip is done on the blocks (BC1-BC5, BC7).")]
++        public bool KeepCompressedDds { get; set; } = false;
++
++        [Category("Image Import Settings")]
++        [Display(Name = "DDS is already flipped")]
++        [Description("With Keep compressed DDS: the DDS was made from a vertically flipped source, so import doesn't flip it again. Needed for BC6H.")]
++        public bool DdsIsFlipped { get; set; } = false;
++
+         public XbmImportArgs()
+         {
+             Keep = false;
+diff --git a/WolvenKit.Common/RED4/BcBlockFlip.cs b/WolvenKit.Common/RED4/BcBlockFlip.cs
+new file mode 100644
+index 000000000..ce4371fbc
+--- /dev/null
++++ b/WolvenKit.Common/RED4/BcBlockFlip.cs
+@@ -0,0 +1,673 @@
++using System;
++using System.Collections.Generic;
++
++namespace WolvenKit.RED4.CR2W;
++
++/// <summary>Block-compressed formats that <see cref="BcBlockFlip"/> can flip without decoding.</summary>
++public enum BcBlockFormat
++{
++    BC1,
++    BC2,
++    BC3,
++    BC4,
++    BC5,
++    BC7
++}
++
++/// <summary>
++/// Flips block-compressed (BCn) texture data vertically without decoding and re-encoding it.
++/// BC1-BC5: always lossless (the index rows of each block are reordered).
++/// BC7: lossless for every block whose partition shape has a flipped twin in the BC7 shape table (all single-subset
++/// blocks and most multi-subset shapes); the other blocks are reported back so the caller can re-encode them.
++/// BC6H is not handled (its endpoint deltas can overflow when an anchor forces an endpoint swap).
++/// </summary>
++public static class BcBlockFlip
++{
++    public static int BlockSize(BcBlockFormat format) => format is BcBlockFormat.BC1 or BcBlockFormat.BC4 ? 8 : 16;
++
++    /// <summary>
++    /// True when a mip level of this height can be flipped block by block: a multiple of 4, or smaller than 4
++    /// (the rows inside the single block row are reversed).
++    /// </summary>
++    public static bool CanFlipHeight(int height) => height > 0 && (height % 4 == 0 || height < 4);
++
++    /// <summary>Row order inside a block after the flip: new row r takes old row RowMap(height)[r].</summary>
++    public static int[] RowMap(int height) => height switch
++    {
++        >= 4 => new[] { 3, 2, 1, 0 },
++        3 => new[] { 2, 1, 0, 3 },
++        2 => new[] { 1, 0, 2, 3 },
++        _ => new[] { 0, 1, 2, 3 }
++    };
++
++    /// <summary>
++    /// Flips one mip level in place. <paramref name="data"/> holds the level's blocks, <paramref name="rowPitch"/> bytes
++    /// per block row. Returns the byte offsets (in the flipped level) of BC7 blocks that were moved but could not be
++    /// flipped losslessly; their content is still the unflipped original block and must be re-encoded by the caller
++    /// with the rows reordered by <see cref="RowMap"/>.
++    /// </summary>
++    public static List<int> FlipLevel(Span<byte> data, int width, int height, int rowPitch, BcBlockFormat format)
++    {
++        if (!CanFlipHeight(height))
++        {
++            throw new ArgumentException($"Height {height} is not a multiple of 4: BC blocks can't be flipped in place.", nameof(height));
++        }
++
++        var blockSize = BlockSize(format);
++        var blocksX = Math.Max(1, (width + 3) / 4);
++        var blocksY = Math.Max(1, (height + 3) / 4);
++        if (rowPitch < blocksX * blockSize || data.Length < rowPitch * blocksY)
++        {
++            throw new ArgumentException("Level data is smaller than its block count.", nameof(data));
++        }
++
++        // 1. reverse the order of the block rows
++        if (height >= 4)
++        {
++            var tmp = new byte[rowPitch];
++            for (int top = 0, bottom = blocksY - 1; top < bottom; top++, bottom--)
++            {
++                var a = data.Slice(top * rowPitch, rowPitch);
++                var b = data.Slice(bottom * rowPitch, rowPitch);
++                a.CopyTo(tmp);
++                b.CopyTo(a);
++                tmp.CopyTo(b);
++            }
++        }
++
++        // 2. reorder the pixel rows inside each block
++        var rows = RowMap(height);
++        var failed = new List<int>();
++        if (rows[0] == 0 && rows[1] == 1 && rows[2] == 2)
++        {
++            return failed; // height 1: nothing to do
++        }
++
++        for (var by = 0; by < blocksY; by++)
++        {
++            for (var bx = 0; bx < blocksX; bx++)
++            {
++                var offset = by * rowPitch + bx * blockSize;
++                if (!FlipBlock(data.Slice(offset, blockSize), format, rows))
++                {
++                    failed.Add(offset);
++                }
++            }
++        }
++
++        return failed;
++    }
++
++    /// <summary>
++    /// Reorders the pixel rows of one block (new row r = old row rows[r]). Returns false, leaving the block unchanged,
++    /// when a BC7 block can't be rewritten losslessly.
++    /// </summary>
++    public static bool FlipBlock(Span<byte> block, BcBlockFormat format, int[] rows)
++    {
++        switch (format)
++        {
++            case BcBlockFormat.BC1:
++                PermuteColorBlock(block, rows);
++                return true;
++            case BcBlockFormat.BC2:
++                PermuteExplicitAlpha(block[..8], rows);
++                PermuteColorBlock(block[8..], rows);
++                return true;
++            case BcBlockFormat.BC3:
++                PermuteAlphaBlock(block[..8], rows);
++                PermuteColorBlock(block[8..], rows);
++                return true;
++            case BcBlockFormat.BC4:
++                PermuteAlphaBlock(block, rows);
++                return true;
++            case BcBlockFormat.BC5:
++                PermuteAlphaBlock(block[..8], rows);
++                PermuteAlphaBlock(block[8..], rows);
++                return true;
++            case BcBlockFormat.BC7:
++                return FlipBc7(block, rows);
++            default:
++                throw new ArgumentOutOfRangeException(nameof(format));
++        }
++    }
++
++    // BC1 colour block: 2 x 16-bit endpoints, then one byte of 2-bit indices per pixel row.
++    private static void PermuteColorBlock(Span<byte> b, int[] rows)
++    {
++        Span<byte> old = stackalloc byte[4];
++        b.Slice(4, 4).CopyTo(old);
++        for (var r = 0; r < 4; r++)
++        {
++            b[4 + r] = old[rows[r]];
++        }
++    }
++
++    // BC2 alpha: 4 bits per pixel, one 16-bit word per pixel row.
++    private static void PermuteExplicitAlpha(Span<byte> b, int[] rows)
++    {
++        Span<byte> old = stackalloc byte[8];
++        b.CopyTo(old);
++        for (var r = 0; r < 4; r++)
++        {
++            b[2 * r] = old[2 * rows[r]];
++            b[2 * r + 1] = old[2 * rows[r] + 1];
++        }
++    }
++
++    // BC3 alpha / BC4 / BC5 channel block: 2 x 8-bit endpoints, then 48 bits of 3-bit indices (12 bits per pixel row).
++    private static void PermuteAlphaBlock(Span<byte> b, int[] rows)
++    {
++        ulong bits = 0;
++        for (var i = 0; i < 6; i++)
++        {
++            bits |= (ulong)b[2 + i] << (8 * i);
++        }
++
++        ulong result = 0;
++        for (var r = 0; r < 4; r++)
++        {
++            result |= ((bits >> (12 * rows[r])) & 0xFFF) << (12 * r);
++        }
++
++        for (var i = 0; i < 6; i++)
++        {
++            b[2 + i] = (byte)(result >> (8 * i));
++        }
++    }
++
++    #region BC7
++
++    // ns subsets, pb partition bits, rb rotation bits, isb index-selection bit, cb colour bits, ab alpha bits,
++    // epb per-endpoint p-bit, spb shared p-bit, ib index bits, ib2 second index bits
++    private readonly record struct Bc7Mode(int Ns, int Pb, int Rb, int Isb, int Cb, int Ab, int Epb, int Spb, int Ib, int Ib2);
++
++    private static readonly Bc7Mode[] s_bc7Modes =
++    {
++        new(3, 4, 0, 0, 4, 0, 1, 0, 3, 0),
++        new(2, 6, 0, 0, 6, 0, 0, 1, 3, 0),
++        new(3, 6, 0, 0, 5, 0, 0, 0, 2, 0),
++        new(2, 6, 0, 0, 7, 0, 1, 0, 2, 0),
++        new(1, 0, 2, 1, 5, 6, 0, 0, 2, 3),
++        new(1, 0, 2, 0, 7, 8, 0, 0, 2, 2),
++        new(1, 0, 0, 0, 7, 7, 1, 0, 4, 0),
++        new(2, 6, 0, 0, 5, 5, 1, 0, 2, 0)
++    };
++
++    private ref struct BitReader
++    {
++        private readonly ReadOnlySpan<byte> _b;
++        public int Pos;
++        public BitReader(ReadOnlySpan<byte> b) { _b = b; Pos = 0; }
++
++        public int Read(int count)
++        {
++            var v = 0;
++            for (var i = 0; i < count; i++, Pos++)
++            {
++                v |= ((_b[Pos >> 3] >> (Pos & 7)) & 1) << i;
++            }
++            return v;
++        }
++    }
++
++    private ref struct BitWriter
++    {
++        private readonly Span<byte> _b;
++        public int Pos;
++        public BitWriter(Span<byte> b) { _b = b; _b.Clear(); Pos = 0; }
++
++        public void Write(int value, int count)
++        {
++            for (var i = 0; i < count; i++, Pos++)
++            {
++                if (((value >> i) & 1) != 0)
++                {
++                    _b[Pos >> 3] |= (byte)(1 << (Pos & 7));
++                }
++            }
++        }
++    }
++
++    private static int Subset(int ns, int shape, int pixel) => ns switch
++    {
++        1 => 0,
++        2 => s_partition2[shape * 16 + pixel],
++        _ => s_partition3[shape * 16 + pixel]
++    };
++
++    private static int Anchor(int ns, int shape, int subset) => subset == 0 ? 0 : ns == 2 ? s_anchor2[shape] : s_anchor3[shape * 2 + subset - 1];
++
++    private static bool IsAnchor(int ns, int shape, int pixel)
++    {
++        for (var s = 0; s < ns; s++)
++        {
++            if (Anchor(ns, shape, s) == pixel)
++            {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // (ns, row map) -> for each shape: new shape and subset relabel (old subset -> new subset), or -1 when there is none
++    private static readonly Dictionary<(int, int, int, int), (int shape, int[] relabel)> s_shapeMaps = new();
++    private static readonly object s_shapeLock = new();
++
++    private static int RowKey(int[] rows) => rows[0] | (rows[1] << 2) | (rows[2] << 4) | (rows[3] << 6);
++
++    // shapeCount: how many shapes the mode can encode (mode 0 has 4 partition bits: shapes 0-15 only)
++    private static (int shape, int[] relabel) MapShape(int ns, int shape, int[] rows, int shapeCount)
++    {
++        var key = (ns, shape, RowKey(rows), shapeCount);
++        lock (s_shapeLock)
++        {
++            if (s_shapeMaps.TryGetValue(key, out var cached))
++            {
++                return cached;
++            }
++        }
++
++        (int, int[]) result = (-1, Array.Empty<int>());
++        for (var candidate = 0; candidate < shapeCount && result.Item1 < 0; candidate++)
++        {
++            var relabel = new[] { -1, -1, -1 };
++            var used = new[] { false, false, false };
++            var ok = true;
++            for (var p = 0; p < 16 && ok; p++)
++            {
++                var oldSubset = Subset(ns, shape, rows[p >> 2] * 4 + (p & 3));
++                var newSubset = Subset(ns, candidate, p);
++                if (relabel[oldSubset] < 0)
++                {
++                    if (used[newSubset])
++                    {
++                        ok = false;
++                    }
++                    else
++                    {
++                        relabel[oldSubset] = newSubset;
++                        used[newSubset] = true;
++                    }
++                }
++                else if (relabel[oldSubset] != newSubset)
++                {
++                    ok = false;
++                }
++            }
++
++            if (ok)
++            {
++                result = (candidate, relabel);
++            }
++        }
++
++        lock (s_shapeLock)
++        {
++            s_shapeMaps[key] = result;
++        }
++        return result;
++    }
++
++    private static bool FlipBc7(Span<byte> block, int[] rows)
++    {
++        var mode = 0;
++        while (mode < 8 && ((block[mode >> 3] >> (mode & 7)) & 1) == 0)
++        {
++            mode++;
++        }
++        if (mode == 8)
++        {
++            return true; // reserved mode: decodes to zero everywhere, flipping changes nothing
++        }
++
++        var m = s_bc7Modes[mode];
++        var reader = new BitReader(block);
++        reader.Read(mode + 1);
++        var shape = reader.Read(m.Pb);
++        var rotation = reader.Read(m.Rb);
++        var indexSelection = reader.Read(m.Isb);
++
++        var endpointCount = m.Ns * 2;
++        var ep = new int[endpointCount, 4];
++        for (var ch = 0; ch < 3; ch++)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                ep[e, ch] = reader.Read(m.Cb);
++            }
++        }
++        if (m.Ab > 0)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                ep[e, 3] = reader.Read(m.Ab);
++            }
++        }
++
++        var pbit = new int[endpointCount];
++        if (m.Epb > 0)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                pbit[e] = reader.Read(1);
++            }
++        }
++        var sharedPbit = new int[m.Ns];
++        if (m.Spb > 0)
++        {
++            for (var s = 0; s < m.Ns; s++)
++            {
++                sharedPbit[s] = reader.Read(1);
++            }
++        }
++
++        var idx = new int[16];
++        for (var p = 0; p < 16; p++)
++        {
++            idx[p] = reader.Read(IsAnchor(m.Ns, shape, p) ? m.Ib - 1 : m.Ib);
++        }
++        var idx2 = new int[16];
++        if (m.Ib2 > 0)
++        {
++            for (var p = 0; p < 16; p++)
++            {
++                idx2[p] = reader.Read(p == 0 ? m.Ib2 - 1 : m.Ib2);
++            }
++        }
++
++        // new shape and subset labels
++        var newShape = shape;
++        int[] relabel = { 0, 1, 2 };
++        if (m.Ns > 1)
++        {
++            (newShape, relabel) = MapShape(m.Ns, shape, rows, 1 << m.Pb);
++            if (newShape < 0)
++            {
++                return false;
++            }
++        }
++
++        var nIdx = new int[16];
++        var nIdx2 = new int[16];
++        for (var p = 0; p < 16; p++)
++        {
++            var src = rows[p >> 2] * 4 + (p & 3);
++            nIdx[p] = idx[src];
++            nIdx2[p] = idx2[src];
++        }
++
++        var nEp = new int[endpointCount, 4];
++        var nPbit = new int[endpointCount];
++        var nShared = new int[m.Ns];
++        for (var s = 0; s < m.Ns; s++)
++        {
++            var t = relabel[s];
++            for (var k = 0; k < 2; k++)
++            {
++                for (var ch = 0; ch < 4; ch++)
++                {
++                    nEp[2 * t + k, ch] = ep[2 * s + k, ch];
++                }
++                nPbit[2 * t + k] = pbit[2 * s + k];
++            }
++            nShared[t] = sharedPbit[s];
++        }
++
++        // The anchor pixel of every subset must have the top index bit clear (it is not stored). When the flip puts a
++        // pixel with that bit set on an anchor, swap the subset's endpoints and invert its indices: BC7's weights are
++        // symmetric (w[n - i] = 64 - w[i]), so every pixel decodes to the same value.
++        var primaryChannels = m.Ib2 == 0 ? new[] { 0, 1, 2, 3 }
++            : mode == 4 && indexSelection == 1 ? new[] { 3 } : new[] { 0, 1, 2 };
++        var secondaryChannels = mode == 4 && indexSelection == 1 ? new[] { 0, 1, 2 } : new[] { 3 };
++
++        for (var s = 0; s < m.Ns; s++)
++        {
++            var anchor = Anchor(m.Ns, newShape, s);
++            if ((nIdx[anchor] >> (m.Ib - 1)) == 0)
++            {
++                continue;
++            }
++
++            var max = (1 << m.Ib) - 1;
++            for (var p = 0; p < 16; p++)
++            {
++                if (Subset(m.Ns, newShape, p) == s)
++                {
++                    nIdx[p] = max - nIdx[p];
++                }
++            }
++            foreach (var ch in primaryChannels)
++            {
++                (nEp[2 * s, ch], nEp[2 * s + 1, ch]) = (nEp[2 * s + 1, ch], nEp[2 * s, ch]);
++            }
++            if (m.Epb > 0)
++            {
++                (nPbit[2 * s], nPbit[2 * s + 1]) = (nPbit[2 * s + 1], nPbit[2 * s]);
++            }
++        }
++
++        if (m.Ib2 > 0 && (nIdx2[0] >> (m.Ib2 - 1)) != 0)
++        {
++            var max = (1 << m.Ib2) - 1;
++            for (var p = 0; p < 16; p++)
++            {
++                nIdx2[p] = max - nIdx2[p];
++            }
++            foreach (var ch in secondaryChannels)
++            {
++                (nEp[0, ch], nEp[1, ch]) = (nEp[1, ch], nEp[0, ch]);
++            }
++        }
++
++        // write the block back
++        var writer = new BitWriter(block);
++        writer.Write(1 << mode, mode + 1);
++        writer.Write(newShape, m.Pb);
++        writer.Write(rotation, m.Rb);
++        writer.Write(indexSelection, m.Isb);
++        for (var ch = 0; ch < 3; ch++)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                writer.Write(nEp[e, ch], m.Cb);
++            }
++        }
++        if (m.Ab > 0)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                writer.Write(nEp[e, 3], m.Ab);
++            }
++        }
++        if (m.Epb > 0)
++        {
++            for (var e = 0; e < endpointCount; e++)
++            {
++                writer.Write(nPbit[e], 1);
++            }
++        }
++        if (m.Spb > 0)
++        {
++            for (var s = 0; s < m.Ns; s++)
++            {
++                writer.Write(nShared[s], 1);
++            }
++        }
++        for (var p = 0; p < 16; p++)
++        {
++            writer.Write(nIdx[p], IsAnchor(m.Ns, newShape, p) ? m.Ib - 1 : m.Ib);
++        }
++        if (m.Ib2 > 0)
++        {
++            for (var p = 0; p < 16; p++)
++            {
++                writer.Write(nIdx2[p], p == 0 ? m.Ib2 - 1 : m.Ib2);
++            }
++        }
++
++        return true;
++    }
++
++    // BC7 partition tables (2 and 3 subsets), copied from DirectXTex BC6HBC7.cpp (MIT licence, (c) Microsoft Corp.),
++    // same values as the BC7 format specification. Index = shape * 16 + pixel.
++
++    private static readonly byte[] s_partition2 =
++    {
++        0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
++        0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
++        0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1,
++        0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1,
++        0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1,
++        0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1,
++        0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
++        0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1,
++        0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0,
++        0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0,
++        0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0,
++        0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0,
++        0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1,
++        0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0,
++        0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0,
++        0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0,
++        0, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0,
++        0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0,
++        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
++        0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0,
++        0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0,
++        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++        0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1,
++        0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0,
++        0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0,
++        0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0,
++        0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0,
++        0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1,
++        0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1,
++        0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0,
++        0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0,
++        0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0,
++        0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0,
++        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
++        0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1,
++        0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1,
++        0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0,
++        0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
++        0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0,
++        0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0,
++        0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1,
++        0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1,
++        0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0,
++        0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0,
++        0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1,
++        0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1,
++        0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1,
++        0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1,
++        0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
++        0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
++        0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0,
++        0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1
++    };
++
++    private static readonly byte[] s_partition3 =
++    {
++        0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2,
++        0, 0, 0, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 2, 1,
++        0, 0, 0, 0, 2, 0, 0, 1, 2, 2, 1, 1, 2, 2, 1, 1,
++        0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2,
++        0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 2,
++        0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
++        0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1,
++        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
++        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,
++        0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2,
++        0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2,
++        0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2,
++        0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 2,
++        0, 0, 1, 1, 2, 0, 0, 1, 2, 2, 0, 0, 2, 2, 2, 0,
++        0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 2,
++        0, 1, 1, 1, 0, 0, 1, 1, 2, 0, 0, 1, 2, 2, 0, 0,
++        0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2,
++        0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 1,
++        0, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 2,
++        0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 1, 2, 2, 2, 1,
++        0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 2, 2, 0, 1, 2, 2,
++        0, 0, 0, 0, 1, 1, 0, 0, 2, 2, 1, 0, 2, 2, 1, 0,
++        0, 1, 2, 2, 0, 1, 2, 2, 0, 0, 1, 1, 0, 0, 0, 0,
++        0, 0, 1, 2, 0, 0, 1, 2, 1, 1, 2, 2, 2, 2, 2, 2,
++        0, 1, 1, 0, 1, 2, 2, 1, 1, 2, 2, 1, 0, 1, 1, 0,
++        0, 0, 0, 0, 0, 1, 1, 0, 1, 2, 2, 1, 1, 2, 2, 1,
++        0, 0, 2, 2, 1, 1, 0, 2, 1, 1, 0, 2, 0, 0, 2, 2,
++        0, 1, 1, 0, 0, 1, 1, 0, 2, 0, 0, 2, 2, 2, 2, 2,
++        0, 0, 1, 1, 0, 1, 2, 2, 0, 1, 2, 2, 0, 0, 1, 1,
++        0, 0, 0, 0, 2, 0, 0, 0, 2, 2, 1, 1, 2, 2, 2, 1,
++        0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 2, 2, 2,
++        0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 1,
++        0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 2,
++        0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0,
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0,
++        0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
++        0, 1, 2, 0, 2, 0, 1, 2, 1, 2, 0, 1, 0, 1, 2, 0,
++        0, 0, 1, 1, 2, 2, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1,
++        0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 1, 1,
++        0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2,
++        0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1,
++        0, 0, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2, 1, 1, 2, 2,
++        0, 0, 2, 2, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 1, 1,
++        0, 2, 2, 0, 1, 2, 2, 1, 0, 2, 2, 0, 1, 2, 2, 1,
++        0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 0, 1, 0, 1,
++        0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
++        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2,
++        0, 2, 2, 2, 0, 1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 1,
++        0, 0, 0, 2, 1, 1, 1, 2, 0, 0, 0, 2, 1, 1, 1, 2,
++        0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2,
++        0, 2, 2, 2, 0, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 2,
++        0, 0, 0, 2, 1, 1, 1, 2, 1, 1, 1, 2, 0, 0, 0, 2,
++        0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 2, 2,
++        0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 1, 2,
++        0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2,
++        0, 0, 2, 2, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2,
++        0, 0, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2,
++        0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1,
++        0, 2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 1, 2, 2, 2,
++        0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
++        0, 1, 1, 1, 2, 0, 1, 1, 2, 2, 0, 1, 2, 2, 2, 0
++    };
++
++    // Anchor pixel of subset 1 (2 subsets), index = shape.
++    private static readonly byte[] s_anchor2 =
++    {
++        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
++        15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
++        15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6,
++        6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15
++    };
++
++    // Anchor pixels of subsets 1 and 2 (3 subsets), index = shape * 2 + (subset - 1).
++    private static readonly byte[] s_anchor3 =
++    {
++        3, 15, 3, 8, 15, 8, 15, 3, 8, 15, 3, 15, 15, 3, 15, 8,
++        8, 15, 8, 15, 6, 15, 6, 15, 6, 15, 5, 15, 3, 15, 3, 8,
++        3, 15, 3, 8, 8, 15, 15, 3, 3, 15, 3, 8, 6, 15, 10, 8,
++        5, 3, 8, 15, 8, 6, 6, 10, 8, 15, 5, 15, 15, 10, 15, 8,
++        8, 15, 15, 3, 3, 15, 5, 10, 6, 10, 10, 8, 8, 9, 15, 10,
++        15, 6, 3, 15, 15, 8, 5, 15, 15, 3, 15, 6, 15, 6, 15, 8,
++        3, 15, 15, 3, 5, 15, 5, 15, 5, 15, 8, 15, 5, 15, 10, 15,
++        5, 15, 10, 15, 8, 15, 13, 15, 15, 3, 12, 15, 3, 15, 3, 8
++    };
++
++    #endregion BC7
++}
+diff --git a/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs b/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs
+new file mode 100644
+index 000000000..9eebc99a4
+--- /dev/null
++++ b/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs
+@@ -0,0 +1,237 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Runtime.InteropServices;
++using DirectXTexNet;
++using WolvenKit.Common.Model.Arguments;
++using WolvenKit.RED4.Types;
++using static WolvenKit.RED4.Types.Enums;
++using DXGI_FORMAT = DirectXTexNet.DXGI_FORMAT;
++using TEX_DIMENSION = DirectXTexNet.TEX_DIMENSION;
++
++namespace WolvenKit.RED4.CR2W;
++
++// Local patch 0011 (DDS passthrough): import a DDS that is already block-compressed in the target format without
++// decompressing and re-encoding it. Its mip levels are kept as they are; the vertical flip that import does is made
++// on the blocks themselves (BcBlockFlip), or skipped when the DDS was made from a pre-flipped source.
++public partial class RedImage
++{
++    /// <summary>
++    /// Builds an xbm from a block-compressed DDS without re-encoding it, when the import settings allow it.
++    /// Returns null when the DDS has to go through the normal (decode and re-encode) import. <paramref name="message"/>
++    /// says what was done or why the DDS is re-encoded (null for a DDS that isn't block-compressed).
++    /// </summary>
++    public static CBitmapTexture? TryXbmFromCompressedDds(string ddsPath, XbmImportArgs args, bool vFlip, out string? message)
++    {
++        message = null;
++        var name = Path.GetFileName(ddsPath);
++        var settingsFlip = vFlip && !args.DdsIsFlipped;
++
++        ScratchImage? scratch = null;
++        try
++        {
++            scratch = TexHelper.Instance.LoadFromDDSFile(ddsPath, DDS_FLAGS.FORCE_DX10_EXT, out var md);
++            var reason = CheckKeepable(md, args, settingsFlip, out var target, out var blockFormat);
++            if (reason != null)
++            {
++                if (TexHelper.Instance.IsCompressed(md.Format))
++                {
++                    message = $"\"{name}\": re-encoding the DDS ({reason}).";
++                }
++                scratch.Dispose();
++                return null;
++            }
++
++            if (md.Format != target && !scratch.OverrideFormat(target))
++            {
++                message = ($"\"{name}\": re-encoding the DDS (can't relabel {md.Format} as {target}).");
++                scratch.Dispose();
++                return null;
++            }
++
++            var reencoded = 0;
++            var total = 0;
++            if (settingsFlip)
++            {
++                (reencoded, total) = FlipBlocks(scratch, blockFormat!.Value, target);
++            }
++
++            var image = new RedImage(scratch);
++            scratch = null; // owned by image now
++            var settings = new RedImageTransformSettings(args.TextureGroup, args.IsGamma, false, args.RawFormat, args.Compression, false, false, args.IsStreamable)
++            {
++                KeepBlocks = true
++            };
++            var (setup, blob) = image.GetSetupAndBlob(settings);
++
++            var flipText = !vFlip ? "no flip" : args.DdsIsFlipped ? "source already flipped" : reencoded == 0 ? "flipped losslessly" : $"flipped, {reencoded} of {total} BC7 blocks re-encoded (no flipped partition shape)";
++            message = ($"\"{name}\": kept the DDS blocks ({target}, {blob.Header.TextureInfo.MipCount} mip levels, {flipText}).");
++
++            return new CBitmapTexture
++            {
++                CookingPlatform = ECookingPlatform.PLATFORM_PC,
++                Width = (uint)blob.Header.SizeInfo.Width,
++                Height = (uint)blob.Header.SizeInfo.Height,
++                Depth = (uint)blob.Header.SizeInfo.Depth,
++                RenderTextureResource = { RenderResourceBlobPC = new CHandle<IRenderResourceBlob>(blob) },
++                Setup = setup
++            };
++        }
++        catch (Exception e)
++        {
++            message = ($"\"{name}\": could not keep the DDS blocks ({e.Message}), re-encoding instead.");
++            scratch?.Dispose();
++            return null;
++        }
++    }
++
++    // Returns null when the DDS can be kept, else the reason it can't.
++    private static string? CheckKeepable(TexMetadata md, XbmImportArgs args, bool flip, out DXGI_FORMAT target, out BcBlockFormat? blockFormat)
++    {
++        target = DXGI_FORMAT.UNKNOWN;
++        blockFormat = null;
++
++        if (!TexHelper.Instance.IsCompressed(md.Format))
++        {
++            return "not block-compressed";
++        }
++        if (args.Compression == ETextureCompression.TCM_None)
++        {
++            return "Compression is TCM_None";
++        }
++        if (md.Dimension != TEX_DIMENSION.TEXTURE2D || md.ArraySize != 1 || md.Depth != 1 || md.IsCubemap())
++        {
++            return "not a single 2D texture";
++        }
++        if (md.Width % 2 != 0 || md.Height % 2 != 0)
++        {
++            return "odd width or height";
++        }
++
++        try
++        {
++            target = (DXGI_FORMAT)CommonFunctions.GetDXGIFormat(args.Compression, args.RawFormat, args.IsGamma);
++        }
++        catch (Exception)
++        {
++            return $"no DXGI format for {args.Compression}";
++        }
++
++        var source = Untyped(md.Format);
++        if (source == null || TexHelper.Instance.MakeLinear(source.Value) != TexHelper.Instance.MakeLinear(target))
++        {
++            return $"the DDS is {md.Format}, the import settings ask for {target}";
++        }
++
++        var premultiply = args.PremultiplyAlpha || args.Compression == ETextureCompression.TCM_DXTAlpha;
++        if (premultiply && HasAlpha(target) && !md.IsPMAlpha())
++        {
++            return "the settings premultiply alpha and the DDS isn't marked premultiplied (DX10 alpha mode)";
++        }
++
++        if (md.MipLevels == 1 && args.GenerateMipMaps)
++        {
++            return "the DDS has no mipmaps and Generate mipMaps is on";
++        }
++
++        blockFormat = target switch
++        {
++            DXGI_FORMAT.BC1_UNORM or DXGI_FORMAT.BC1_UNORM_SRGB => BcBlockFormat.BC1,
++            DXGI_FORMAT.BC2_UNORM or DXGI_FORMAT.BC2_UNORM_SRGB => BcBlockFormat.BC2,
++            DXGI_FORMAT.BC3_UNORM or DXGI_FORMAT.BC3_UNORM_SRGB => BcBlockFormat.BC3,
++            DXGI_FORMAT.BC4_UNORM => BcBlockFormat.BC4,
++            DXGI_FORMAT.BC5_UNORM => BcBlockFormat.BC5,
++            DXGI_FORMAT.BC7_UNORM or DXGI_FORMAT.BC7_UNORM_SRGB => BcBlockFormat.BC7,
++            _ => null
++        };
++
++        if (flip)
++        {
++            if (blockFormat == null)
++            {
++                return $"{target} blocks can't be flipped in place: flip the source before compressing and set DdsIsFlipped";
++            }
++            for (var mip = 0; mip < md.MipLevels; mip++)
++            {
++                if (!BcBlockFlip.CanFlipHeight(Math.Max(1, md.Height >> mip)))
++                {
++                    return $"mip {mip} height {Math.Max(1, md.Height >> mip)} isn't a multiple of 4: flip the source and set DdsIsFlipped";
++                }
++            }
++        }
++
++        return null;
++    }
++
++    // typeless BC formats read as their UNORM (or UF16) twin
++    private static DXGI_FORMAT? Untyped(DXGI_FORMAT f) => f switch
++    {
++        DXGI_FORMAT.BC1_TYPELESS => DXGI_FORMAT.BC1_UNORM,
++        DXGI_FORMAT.BC2_TYPELESS => DXGI_FORMAT.BC2_UNORM,
++        DXGI_FORMAT.BC3_TYPELESS => DXGI_FORMAT.BC3_UNORM,
++        DXGI_FORMAT.BC4_TYPELESS => DXGI_FORMAT.BC4_UNORM,
++        DXGI_FORMAT.BC5_TYPELESS => DXGI_FORMAT.BC5_UNORM,
++        DXGI_FORMAT.BC6H_TYPELESS => null,
++        DXGI_FORMAT.BC7_TYPELESS => DXGI_FORMAT.BC7_UNORM,
++        _ => f
++    };
++
++    // Flips every mip level in place; BC7 blocks with no flipped partition shape are re-encoded (decoded, rows
++    // reordered, compressed again). Returns (re-encoded blocks, all blocks).
++    private static unsafe (int reencoded, int total) FlipBlocks(ScratchImage scratch, BcBlockFormat blockFormat, DXGI_FORMAT format)
++    {
++        var md = scratch.GetMetadata();
++        var blockSize = BcBlockFlip.BlockSize(blockFormat);
++        var reencoded = 0;
++        var total = 0;
++
++        for (var mip = 0; mip < md.MipLevels; mip++)
++        {
++            var img = scratch.GetImage(mip, 0, 0);
++            var blocksY = Math.Max(1, (img.Height + 3) / 4);
++            total += Math.Max(1, (img.Width + 3) / 4) * blocksY;
++
++            var level = new Span<byte>((void*)img.Pixels, checked((int)(img.RowPitch * blocksY)));
++            var failed = BcBlockFlip.FlipLevel(level, img.Width, img.Height, (int)img.RowPitch, blockFormat);
++            if (failed.Count == 0)
++            {
++                continue;
++            }
++
++            ReencodeBlocks(level, failed, blockSize, format, BcBlockFlip.RowMap(img.Height));
++            reencoded += failed.Count;
++        }
++
++        return (reencoded, total);
++    }
++
++    private static unsafe void ReencodeBlocks(Span<byte> level, List<int> offsets, int blockSize, DXGI_FORMAT format, int[] rows)
++    {
++        // one 4-pixel-high strip holding the blocks side by side
++        using var strip = TexHelper.Instance.Initialize2D(format, offsets.Count * 4, 4, 1, 1, CP_FLAGS.NONE);
++        var stripImg = strip.GetImage(0, 0, 0);
++        var stripBlocks = new Span<byte>((void*)stripImg.Pixels, offsets.Count * blockSize);
++        for (var i = 0; i < offsets.Count; i++)
++        {
++            level.Slice(offsets[i], blockSize).CopyTo(stripBlocks.Slice(i * blockSize, blockSize));
++        }
++
++        using var decoded = strip.Decompress(DXGI_FORMAT.UNKNOWN);
++        var dec = decoded.GetImage(0, 0, 0);
++        var pitch = (int)dec.RowPitch;
++        var pixels = new Span<byte>((void*)dec.Pixels, pitch * 4);
++        var copy = pixels.ToArray();
++        for (var r = 0; r < 4; r++)
++        {
++            copy.AsSpan(rows[r] * pitch, pitch).CopyTo(pixels.Slice(r * pitch, pitch));
++        }
++
++        using var encoded = decoded.Compress(format, TEX_COMPRESS_FLAGS.PARALLEL | TEX_COMPRESS_FLAGS.BC7_USE_3SUBSETS, 0.5F);
++        var enc = encoded.GetImage(0, 0, 0);
++        var encBlocks = new Span<byte>((void*)enc.Pixels, offsets.Count * blockSize);
++        for (var i = 0; i < offsets.Count; i++)
++        {
++            encBlocks.Slice(i * blockSize, blockSize).CopyTo(level.Slice(offsets[i], blockSize));
++        }
++    }
++}
+diff --git a/WolvenKit.Common/RED4/RedImage.cs b/WolvenKit.Common/RED4/RedImage.cs
+index 2a5022f34..1b957bcf6 100644
+--- a/WolvenKit.Common/RED4/RedImage.cs
++++ b/WolvenKit.Common/RED4/RedImage.cs
+@@ -584,6 +584,9 @@ public partial class RedImage : IDisposable
+     {
+         public bool AllowTextureDowngrade { get; } = false; // unused
+         public byte AlphaToCoverageThreshold { get; } = 0; // unused
++
++        /// <summary>Local patch 0011: the image already holds the final blocks (kept DDS); no conversion, flip, premultiply, mipmaps or compression.</summary>
++        public bool KeepBlocks { get; init; }
+     }
+ 
+     private static bool HasAlpha(DXGI_FORMAT format)
+@@ -658,6 +661,8 @@ public partial class RedImage : IDisposable
+ 
+         var outImageFormat = CommonFunctions.GetDXGIFormat(settings.Compression, settings.RawFormat, settings.IsGamma);
+ 
++        if (!settings.KeepBlocks)
++        {
+         if (settings.Compression == ETextureCompression.TCM_None && metadata.Format != (DXGI_FORMAT)outImageFormat)
+         {
+             tmpImage = true;
+@@ -740,6 +745,7 @@ public partial class RedImage : IDisposable
+                 img = img.Compress((DXGI_FORMAT)outImageFormat, TEX_COMPRESS_FLAGS.PARALLEL, 0.5F);
+             }
+         }
++        } // !KeepBlocks
+ 
+         metadata = img.GetMetadata();
+ 
+diff --git a/WolvenKit.Modkit/RED4/Import.cs b/WolvenKit.Modkit/RED4/Import.cs
+index d2a8b4092..00829aac9 100644
+--- a/WolvenKit.Modkit/RED4/Import.cs
++++ b/WolvenKit.Modkit/RED4/Import.cs
+@@ -361,7 +361,8 @@ namespace WolvenKit.Modkit.RED4
+                     return false;
+                 }
+ 
+-                args = new XbmImportArgs(xbm.Setup);
++                // local patch 0011: keep the DDS passthrough options when the settings come from the existing xbm
++                args = new XbmImportArgs(xbm.Setup) { KeepCompressedDds = args.KeepCompressedDds, DdsIsFlipped = args.DdsIsFlipped };
+             }
+ 
+             var extension = Path.GetExtension(infilePath);
+@@ -377,6 +378,26 @@ namespace WolvenKit.Modkit.RED4
+                 return false;
+             }
+ 
++            var outpath = new RedRelativePath(rawRelative)
++                .ChangeBaseDir(outDir)
++                .ChangeExtension(ERedExtension.xbm.ToString());
++
++            // Local patch 0011: keep a DDS that is already compressed in the target format (no decode, no re-encode)
++            if (args.KeepCompressedDds && string.Equals(extension, ".dds", StringComparison.OrdinalIgnoreCase)
++                && args.TextureGroup != GpuWrapApieTextureGroup.TEXG_Generic_LUT)
++            {
++                var kept = RedImage.TryXbmFromCompressedDds(infilePath, args, true, out var keepMessage);
++                if (keepMessage != null)
++                {
++                    _loggerService.Info(keepMessage);
++                }
++                if (kept != null)
++                {
++                    WriteXbm(kept);
++                    return true;
++                }
++            }
++
+             var image = RedImage.LoadFromFile(infilePath);
+             if (image == null)
+             {
+@@ -400,19 +421,20 @@ namespace WolvenKit.Modkit.RED4
+ 
+             // create resource
+             var bitmap = image.SaveToXBM(args, true);
++            WriteXbm(bitmap);
+ 
+-            var outpath = new RedRelativePath(rawRelative)
+-                .ChangeBaseDir(outDir)
+-                .ChangeExtension(ERedExtension.xbm.ToString());
+-            if (!File.Exists(outpath.FullPath))
++            return true;
++
++            void WriteXbm(CBitmapTexture xbm)
+             {
+-                EnsureFolder(outpath.FullPath);
++                if (!File.Exists(outpath.FullPath))
++                {
++                    EnsureFolder(outpath.FullPath);
++                }
++                using var fs = new FileStream(outpath.FullPath, FileMode.Create, FileAccess.ReadWrite);
++                using var writer = new CR2WWriter(fs) { LoggerService = _loggerService };
++                writer.WriteFile(new CR2WFile { RootChunk = xbm });
+             }
+-            using var fs = new FileStream(outpath.FullPath, FileMode.Create, FileAccess.ReadWrite);
+-            using var writer = new CR2WWriter(fs) { LoggerService = _loggerService };
+-            writer.WriteFile(new CR2WFile { RootChunk = bitmap });
+-
+-            return true;
+         }
+ 
+         private bool ImportGltf(RedRelativePath rawRelative, DirectoryInfo outDir, GltfImportArgs args)

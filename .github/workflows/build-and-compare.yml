@@ -136,8 +136,93 @@ jobs:
         if: always()
         with: { name: results-windows, path: results-windows/ }
 
+  passthrough-linux:
+    # patch 0011 (keep pre-compressed DDS): block-flip fuzz test, end-to-end import tests, wrapper vs normal import
+    needs: managed-and-smoke
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - uses: actions/download-artifact@v4
+        with: { name: backend-linux-x64, path: backend }
+      - name: WolvenKit tag + 0010 (base) and + 0011
+        run: |
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch $WK_TAG https://github.com/WolvenKit/WolvenKit.git wk
+          git -C wk apply --whitespace=nowarn ../patches/0010-textures-on-linux.patch
+          cp -r wk wk-base
+          git -C wk apply --whitespace=nowarn ../patches/0011-keep-precompressed-dds.patch
+          git -C wk diff --stat
+          for t in wk wk-base; do
+            o=cli; [ $t = wk-base ] && o=cli-base
+            dotnet publish $t/WolvenKit.CLI/WolvenKit.CLI.csproj -o $o -r linux-x64 -c Release --no-self-contained -p:DebugType=None -p:DebugSymbols=false > publish-$o.log
+            cp backend/impl/DirectXTexNetImpl.dll backend/native-out/libDirectXTexNetNative.so $o/lib/
+          done
+      - name: Test tools (ddsmake, flip harness, bc7enc_rdo b943862)
+        run: |
+          dotnet build passthrough/tests/ddsmake -c Release -o ddsmake -p:WkCli=$PWD/cli
+          mkdir -p ddsmake/lib && cp cli/lib/DirectXTexNetImpl.dll cli/lib/libDirectXTexNetNative.so ddsmake/lib/ && cp cli/DirectXTexNet.dll ddsmake/
+          dotnet build passthrough/tests/harness -c Release -o harness -p:FlipSrc=$PWD/wk/WolvenKit.Common/RED4/BcBlockFlip.cs
+          git clone -q https://github.com/richgel999/bc7enc_rdo.git bc7src && git -C bc7src checkout -q b943862
+          CXXFLAGS="-include cstdint" cmake -S bc7src -B bc7src/b -DCMAKE_BUILD_TYPE=Release -Wno-dev > /dev/null && cmake --build bc7src/b -j4 > /dev/null
+          python3 -m venv venv && venv/bin/pip install -q numpy pillow etcpak texture2ddecoder
+      - name: Block flip fuzz test (independent decoder)
+        run: venv/bin/python -I passthrough/tests/fuzz_flip.py "$PWD/harness/harness" | tee fuzz.txt
+      - name: End-to-end passthrough tests
+        run: venv/bin/python -I passthrough/tests/test_passthrough.py "$PWD/cli/WolvenKit.CLI" "$PWD/cli-base/WolvenKit.CLI" "$PWD/ddsmake/ddsmake" "$PWD/pt" | tee passthrough.txt
+      - name: Wrapper vs WolvenKit's own import
+        run: |
+          venv/bin/python -I -c "
+          import sys; sys.path.insert(0, 'passthrough/tests')
+          import numpy as np; from PIL import Image
+          y, x = np.mgrid[0:512, 0:512]; r = np.random.default_rng(5)
+          img = np.dstack([x // 2, y // 2, (x ^ y) & 255, 255 - (x + y) // 4]).astype(np.uint8)
+          img[:64, :, :3] = (255, 0, 0); Image.fromarray(img).save('wrap.png')"
+          export WK_CLI=$PWD/cli/WolvenKit.CLI WK_DDSMAKE=$PWD/ddsmake/ddsmake WK_BC7ENC=$PWD/bc7src/b/bc7enc
+          for c in "TCM_QualityColor --gamma" "TCM_DXTNoAlpha" "TCM_DXTAlpha" "TCM_QualityR --rawformat TRF_Grayscale" "TCM_Normalmap" "TCM_HalfHDR_Unsigned --rawformat TRF_HDRFloat"; do
+            set -- $c; venv/bin/python -I passthrough/tools/wk-fast-texture-import.py wrap.png -o wout/$1 --compression $c | tee -a wrapper.txt
+          done
+          venv/bin/python -I passthrough/tests/compare_wrapper.py "$PWD/cli/WolvenKit.CLI" wrap.png wout cmp | grep -v '^[-+@]' | tee -a wrapper.txt
+          grep -q 'ORIENTATION ALL OK' wrapper.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: passthrough-linux, path: "*.txt\npt/results.json" }
+
+  passthrough-windows:
+    # patch 0011 on Windows: WolvenKit's own Windows DirectXTexNet (and Direct3D device when present)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: WolvenKit tag + 0010 (base) and + 0011, win-x64
+        shell: bash
+        run: |
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch $WK_TAG https://github.com/WolvenKit/WolvenKit.git wk
+          git -C wk apply --whitespace=nowarn ../patches/0010-textures-on-linux.patch
+          cp -r wk wk-base
+          git -C wk apply --whitespace=nowarn ../patches/0011-keep-precompressed-dds.patch
+          git -C wk diff --stat
+          dotnet publish wk/WolvenKit.CLI/WolvenKit.CLI.csproj -o cli -r win-x64 -c Release --no-self-contained -p:DebugType=None -p:DebugSymbols=false > publish-cli.log
+          dotnet publish wk-base/WolvenKit.CLI/WolvenKit.CLI.csproj -o cli-base -r win-x64 -c Release --no-self-contained -p:DebugType=None -p:DebugSymbols=false > publish-base.log
+          ls cli/lib
+      - name: Test tools
+        shell: bash
+        run: |
+          dotnet build passthrough/tests/ddsmake -c Release -o ddsmake -p:WkCli=$(cygpath -m "$PWD/cli")
+          cp -r cli/lib ddsmake/ && cp cli/DirectXTexNet.dll ddsmake/
+          pip install -q numpy pillow etcpak texture2ddecoder
+      - name: End-to-end passthrough tests
+        shell: bash
+        run: python -I passthrough/tests/test_passthrough.py "$PWD/cli/WolvenKit.CLI.exe" "$PWD/cli-base/WolvenKit.CLI.exe" "$PWD/ddsmake/ddsmake.exe" "$PWD/pt" | tee passthrough.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: passthrough-windows, path: "*.txt\npt/results.json" }
+
   compare:
-    needs: [linux-cli, windows-official]
+    needs: [linux-cli, windows-official, passthrough-linux, passthrough-windows]
     if: always()
     runs-on: ubuntu-22.04
     steps:
