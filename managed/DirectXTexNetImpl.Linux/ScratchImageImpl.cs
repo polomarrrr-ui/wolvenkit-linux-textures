@@ -41,6 +41,15 @@ namespace DirectXTexNet
             if (IsDisposed) throw new ObjectDisposedException(GetType().Name);
         }
 
+        // Checks a native result and keeps this object (and so its native image) reachable until the native call has
+        // returned: without it the JIT may treat `this` as dead during the call and the finalizer could free the pixels
+        // being read (review 2026-12-21, "not shown" item, added as insurance).
+        protected void CheckAlive(int hr)
+        {
+            GC.KeepAlive(this);
+            Native.Check(hr);
+        }
+
         public override int GetImageCount() { ThrowIfDisposed(); return Images().Length; }
 
         public override int ComputeImageIndex(int mip, int item, int slice)
@@ -77,7 +86,7 @@ namespace DirectXTexNet
             var imgs = Images(); var meta = Meta();
             fixed (NImage* p = imgs)
             {
-                Native.Check(op(p, (ulong)imgs.Length, meta, 0, out var h));
+                CheckAlive(op(p, (ulong)imgs.Length, meta, 0, out var h));
                 return new OwnedScratchImage(h);
             }
         }
@@ -88,7 +97,7 @@ namespace DirectXTexNet
             var imgs = Images();
             if (index < 0 || index >= imgs.Length) throw new IndexOutOfRangeException();
             var one = imgs[index]; var meta = Meta();
-            Native.Check(op(&one, 1, meta, 1, out var h));
+            CheckAlive(op(&one, 1, meta, 1, out var h));
             return new OwnedScratchImage(h);
         }
 
@@ -106,7 +115,7 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var img = Slice(imageIndex, 1)[0];
-            Native.Check(Native.dxtn_init_from_image(img, allow1D ? 1 : 0, (uint)flags, out var h));
+            CheckAlive(Native.dxtn_init_from_image(img, allow1D ? 1 : 0, (uint)flags, out var h));
             return new OwnedScratchImage(h);
         }
 
@@ -114,21 +123,21 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var s = Slice(startIndex, nImages);
-            fixed (NImage* p = s) { Native.Check(Native.dxtn_init_array_from_images(p, (ulong)s.Length, allow1D ? 1 : 0, (uint)flags, out var h)); return new OwnedScratchImage(h); }
+            fixed (NImage* p = s) { CheckAlive(Native.dxtn_init_array_from_images(p, (ulong)s.Length, allow1D ? 1 : 0, (uint)flags, out var h)); return new OwnedScratchImage(h); }
         }
 
         public override ScratchImage CreateCubeCopy(int startIndex, int nImages, CP_FLAGS flags)
         {
             ThrowIfDisposed();
             var s = Slice(startIndex, nImages);
-            fixed (NImage* p = s) { Native.Check(Native.dxtn_init_cube_from_images(p, (ulong)s.Length, (uint)flags, out var h)); return new OwnedScratchImage(h); }
+            fixed (NImage* p = s) { CheckAlive(Native.dxtn_init_cube_from_images(p, (ulong)s.Length, (uint)flags, out var h)); return new OwnedScratchImage(h); }
         }
 
         public override ScratchImage CreateVolumeCopy(int startIndex, int depth, CP_FLAGS flags)
         {
             ThrowIfDisposed();
             var s = Slice(startIndex, depth);
-            fixed (NImage* p = s) { Native.Check(Native.dxtn_init_3d_from_images(p, (ulong)s.Length, (uint)flags, out var h)); return new OwnedScratchImage(h); }
+            fixed (NImage* p = s) { CheckAlive(Native.dxtn_init_3d_from_images(p, (ulong)s.Length, (uint)flags, out var h)); return new OwnedScratchImage(h); }
         }
 
         public override ScratchImage CreateCopyWithEmptyMipMaps(int levels, DXGI_FORMAT fmt, CP_FLAGS flags, bool zeroOutMipMaps)
@@ -141,7 +150,7 @@ namespace DirectXTexNet
                 Width = m.Width, Height = m.Height, Depth = 1, ArraySize = m.ArraySize, MipLevels = (ulong)levels,
                 MiscFlags = m.MiscFlags & 0x4u /* TEXTURECUBE */, MiscFlags2 = 0, Format = (int)fmt, Dimension = (int)TEX_DIMENSION.TEXTURE2D,
             };
-            Native.Check(Native.dxtn_initialize(nm, (uint)flags, out var h));
+            CheckAlive(Native.dxtn_initialize(nm, (uint)flags, out var h));
             var result = new OwnedScratchImage(h);
             try
             {
@@ -150,7 +159,7 @@ namespace DirectXTexNet
                 {
                     var src = Images()[(int)Native.dxtn_compute_index(m, 0, item, 0)];
                     var dst = dstImgs[(int)Native.dxtn_compute_index(dstMeta, 0, item, 0)];
-                    Native.Check(Native.dxtn_copy_rectangle(src, 0, 0, m.Width, m.Height, dst, 0, 0, 0));
+                    CheckAlive(Native.dxtn_copy_rectangle(src, 0, 0, m.Width, m.Height, dst, 0, 0, 0));
                     if (zeroOutMipMaps)
                     {
                         for (ulong mip = 1; mip < dstMeta.MipLevels; mip++)
@@ -175,14 +184,14 @@ namespace DirectXTexNet
             ThrowIfDisposed();
             var one = Slice(imageIndex, 1);
             var m = OneImageMeta(one[0]);
-            fixed (NImage* p = one) { Native.Check(Native.dxtn_save_dds(p, 1, m, (uint)flags, out var b)); return BlobStream.Take(b); }
+            fixed (NImage* p = one) { CheckAlive(Native.dxtn_save_dds(p, 1, m, (uint)flags, out var b)); return BlobStream.Take(b); }
         }
 
         public override UnmanagedMemoryStream SaveToDDSMemory(DDS_FLAGS flags)
         {
             ThrowIfDisposed();
             var imgs = Images(); var m = Meta();
-            fixed (NImage* p = imgs) { Native.Check(Native.dxtn_save_dds(p, (ulong)imgs.Length, m, (uint)flags, out var b)); return BlobStream.Take(b); }
+            fixed (NImage* p = imgs) { CheckAlive(Native.dxtn_save_dds(p, (ulong)imgs.Length, m, (uint)flags, out var b)); return BlobStream.Take(b); }
         }
 
         public override void SaveToDDSFile(int imageIndex, DDS_FLAGS flags, string szFile) { using var s = SaveToDDSMemory(imageIndex, flags); WriteFile(s, szFile); }
@@ -192,7 +201,7 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var img = Slice(imageIndex, 1)[0];
-            Native.Check(Native.dxtn_save_hdr(img, out var b));
+            CheckAlive(Native.dxtn_save_hdr(img, out var b));
             return BlobStream.Take(b);
         }
 
@@ -202,7 +211,7 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var img = Slice(imageIndex, 1)[0];
-            Native.Check(Native.dxtn_save_tga(img, out var b));
+            CheckAlive(Native.dxtn_save_tga(img, out var b));
             return BlobStream.Take(b);
         }
 
@@ -212,7 +221,7 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var s = Slice(start, count);
-            fixed (NImage* p = s) { Native.Check(Native.dxtn_wic_save(p, (ulong)s.Length, (uint)flags, container, quality, out var b)); return BlobStream.Take(b); }
+            fixed (NImage* p = s) { CheckAlive(Native.dxtn_wic_save(p, (ulong)s.Length, (uint)flags, container, quality, out var b)); return BlobStream.Take(b); }
         }
 
         public override UnmanagedMemoryStream SaveToWICMemory(int imageIndex, WIC_FLAGS flags, Guid guidContainerFormat) =>
@@ -272,7 +281,7 @@ namespace DirectXTexNet
         {
             ThrowIfDisposed();
             var s = Slice(startIndex, depth); var meta = Meta();
-            fixed (NImage* p = s) { Native.Check(Native.dxtn_generate_mipmaps_3d(p, (ulong)s.Length, meta, 1, (uint)filter, (ulong)levels, out var h)); return new OwnedScratchImage(h); }
+            fixed (NImage* p = s) { CheckAlive(Native.dxtn_generate_mipmaps_3d(p, (ulong)s.Length, meta, 1, (uint)filter, (ulong)levels, out var h)); return new OwnedScratchImage(h); }
         }
         public override ScratchImage GenerateMipMaps3D(TEX_FILTER_FLAGS filter, int levels) =>
             RunAll((NImage* p, ulong n, in NMeta m, int s, out IntPtr h) => Native.dxtn_generate_mipmaps_3d(p, n, m, s, (uint)filter, (ulong)levels, out h));
@@ -307,7 +316,7 @@ namespace DirectXTexNet
         {
             NEvalFn fn = (px, w, y) => f(px, (nint)w, (nint)y);
             var meta = Meta();
-            fixed (NImage* p = imgs) { Native.Check(Native.dxtn_evaluate_image(p, (ulong)imgs.Length, meta, single, Marshal.GetFunctionPointerForDelegate(fn))); }
+            fixed (NImage* p = imgs) { CheckAlive(Native.dxtn_evaluate_image(p, (ulong)imgs.Length, meta, single, Marshal.GetFunctionPointerForDelegate(fn))); }
             GC.KeepAlive(fn);
         }
 
@@ -322,7 +331,7 @@ namespace DirectXTexNet
             {
                 fixed (NImage* p = imgs)
                 {
-                    Native.Check(Native.dxtn_transform_image(p, (ulong)imgs.Length, meta, single, Marshal.GetFunctionPointerForDelegate(fn), out var h));
+                    CheckAlive(Native.dxtn_transform_image(p, (ulong)imgs.Length, meta, single, Marshal.GetFunctionPointerForDelegate(fn), out var h));
                     return new OwnedScratchImage(h);
                 }
             }
@@ -359,6 +368,7 @@ namespace DirectXTexNet
             Native.dxtn_scratch_query(_h, out _meta, out var n, out _, out _);
             _images = new NImage[n];
             fixed (NImage* p = _images) Native.dxtn_scratch_images(_h, p, n);
+            GC.KeepAlive(this);
         }
 
         protected override NImage[] Images() => _images;
@@ -371,16 +381,17 @@ namespace DirectXTexNet
             ThrowIfDisposed();
             bool ok = Native.dxtn_scratch_override_format(_h, (int)f) != 0;
             if (ok) Refresh();
+            GC.KeepAlive(this);
             return ok;
         }
 
         public override bool OwnsData() => true;
 
-        public override IntPtr GetPixels() { ThrowIfDisposed(); Native.dxtn_scratch_query(_h, out _, out _, out var p, out _); return p; }
+        public override IntPtr GetPixels() { ThrowIfDisposed(); Native.dxtn_scratch_query(_h, out _, out _, out var p, out _); GC.KeepAlive(this); return p; }
 
-        public override long GetPixelsSize() { ThrowIfDisposed(); Native.dxtn_scratch_query(_h, out _, out _, out _, out var s); return (long)s; }
+        public override long GetPixelsSize() { ThrowIfDisposed(); Native.dxtn_scratch_query(_h, out _, out _, out _, out var s); GC.KeepAlive(this); return (long)s; }
 
-        public override bool IsAlphaAllOpaque() { ThrowIfDisposed(); return Native.dxtn_scratch_is_alpha_all_opaque(_h) != 0; }
+        public override bool IsAlphaAllOpaque() { ThrowIfDisposed(); bool r = Native.dxtn_scratch_is_alpha_all_opaque(_h) != 0; GC.KeepAlive(this); return r; }
 
         public override void Dispose()
         {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <csetjmp>
+#include <cstdint>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <tiffio.h>
 #define _BASETSD_H_ // INT32 comes from DirectX-Headers' basetsd.h stub
 #include <jpeglib.h>
+#include <jerror.h>
 
 #include "dxtn_internal.h"
 
@@ -177,7 +179,12 @@ namespace
         std::memcpy(out, r->p + r->pos, len);
         r->pos += len;
     }
-    void PngWriteFn(png_structp st, png_bytep data, png_size_t len) { static_cast<MemWriter*>(png_get_io_ptr(st))->Put(data, len); }
+    void PngWriteFn(png_structp st, png_bytep data, png_size_t len)
+    {
+        bool ok = true;
+        try { static_cast<MemWriter*>(png_get_io_ptr(st))->Put(data, len); } catch (...) { ok = false; }
+        if (!ok) png_error(st, "out of memory");                   // no C++ exception through libpng's C frames
+    }
     void PngFlushFn(png_structp) {}
     void PngWarn(png_structp, png_const_charp) {}
 
@@ -313,6 +320,31 @@ namespace
     void JpegErrorExit(j_common_ptr c) { longjmp(reinterpret_cast<JpegErr*>(c->err)->jb, 1); }
     void JpegNoMsg(j_common_ptr) {}
 
+    // JPEG output into a std::vector owned by the caller. Replaces jpeg_mem_dest, whose buffer handling made the error
+    // path free a pointer libjpeg had already freed after growing the buffer (review 2026-12-21, EncodeJPEG note).
+    struct JpegVecDest { jpeg_destination_mgr pub; std::vector<uint8_t>* out; JOCTET buf[65536]; };
+    bool JpegAppend(JpegVecDest* d, size_t n) noexcept
+    {
+        try { d->out->insert(d->out->end(), d->buf, d->buf + n); return true; } catch (...) { return false; }
+    }
+    void JpegDestInit(j_compress_ptr c)
+    {
+        auto d = reinterpret_cast<JpegVecDest*>(c->dest);
+        d->pub.next_output_byte = d->buf; d->pub.free_in_buffer = sizeof(d->buf);
+    }
+    boolean JpegDestEmpty(j_compress_ptr c)
+    {
+        auto d = reinterpret_cast<JpegVecDest*>(c->dest);
+        if (!JpegAppend(d, sizeof(d->buf))) ERREXIT(c, JERR_OUT_OF_MEMORY);
+        d->pub.next_output_byte = d->buf; d->pub.free_in_buffer = sizeof(d->buf);
+        return TRUE;
+    }
+    void JpegDestTerm(j_compress_ptr c)
+    {
+        auto d = reinterpret_cast<JpegVecDest*>(c->dest);
+        if (!JpegAppend(d, sizeof(d->buf) - d->pub.free_in_buffer)) ERREXIT(c, JERR_OUT_OF_MEMORY);
+    }
+
     HRESULT DecodeJPEG(const uint8_t* src, size_t size, uint32_t flags, TexMetadata* meta, ScratchImage& img)
     {
         jpeg_decompress_struct cinfo{}; JpegErr err{};
@@ -330,11 +362,13 @@ namespace
         HRESULT hr = img.Initialize2D(fmt, cinfo.output_width, cinfo.output_height, 1, 1);
         if (FAILED(hr)) { jpeg_destroy_decompress(&cinfo); return hr; }
         const Image* im = img.GetImage(0, 0, 0);
-        std::vector<uint8_t> line(cmyk ? size_t(cinfo.output_width) * 4 : 0);
+        // CMYK row buffer from libjpeg's own pool: freed by jpeg_destroy_decompress, also after an error longjmp
+        // (a std::vector here leaked when the error handler jumped over its destructor; review 2026-12-21, F4).
+        JSAMPROW line = cmyk ? (*cinfo.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE, cinfo.output_width * 4, 1)[0] : nullptr;
         while (cinfo.output_scanline < cinfo.output_height)
         {
             uint8_t* row = im->pixels + size_t(cinfo.output_scanline) * im->rowPitch;
-            JSAMPROW r = cmyk ? line.data() : row;
+            JSAMPROW r = cmyk ? line : row;
             jpeg_read_scanlines(&cinfo, &r, 1);
             if (cmyk)
             {
@@ -375,10 +409,13 @@ namespace
 
         jpeg_compress_struct cinfo{}; JpegErr err{};
         cinfo.err = jpeg_std_error(&err.mgr); err.mgr.error_exit = JpegErrorExit; err.mgr.output_message = JpegNoMsg;
-        unsigned char* mem = nullptr; unsigned long memSize = 0;
-        if (setjmp(err.jb)) { jpeg_destroy_compress(&cinfo); free(mem); return E_FAIL_; }
+        std::vector<uint8_t> bytes;                                 // declared before setjmp: destroyed normally on error
+        JpegVecDest dest{};
+        dest.out = &bytes;
+        dest.pub.init_destination = JpegDestInit; dest.pub.empty_output_buffer = JpegDestEmpty; dest.pub.term_destination = JpegDestTerm;
+        if (setjmp(err.jb)) { jpeg_destroy_compress(&cinfo); return E_FAIL_; }
         jpeg_create_compress(&cinfo);
-        jpeg_mem_dest(&cinfo, &mem, &memSize);
+        cinfo.dest = &dest.pub;
         cinfo.image_width = static_cast<JDIMENSION>(im->width);
         cinfo.image_height = static_cast<JDIMENSION>(im->height);
         cinfo.input_components = gray ? 1 : 4;
@@ -395,8 +432,7 @@ namespace
         }
         jpeg_finish_compress(&cinfo);
         jpeg_destroy_compress(&cinfo);
-        out.assign(mem, mem + memSize);
-        free(mem);
+        out.swap(bytes);
         return S_OK;
     }
 
@@ -407,10 +443,14 @@ namespace
         auto u32 = [&](size_t o) -> uint32_t { return src[o] | src[o + 1] << 8 | src[o + 2] << 16 | uint32_t(src[o + 3]) << 24; };
         if (size < 26 || src[0] != 'B' || src[1] != 'M') return E_BADDATA;
         const uint32_t off = u32(10), hs = u32(14);
-        if (hs < 12 || 14 + size_t(hs) > size) return E_BADDATA;
+        // OS/2 1.x (12) or Windows BITMAPINFOHEADER and later (>= 40): every field read below lies inside the header
+        // (review 2026-12-21, F1: 13..39 read past the input).
+        if ((hs != 12 && hs < 40) || 14 + size_t(hs) > size) return E_BADDATA;
         int32_t w, h; uint32_t bpp, comp = 0, clrUsed = 0;
         if (hs == 12) { w = int16_t(u16(18)); h = int16_t(u16(20)); bpp = u16(24); }
         else { w = int32_t(u32(18)); h = int32_t(u32(22)); bpp = u16(28); comp = u32(30); clrUsed = u32(46); }
+        if (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return E_BADDATA;
+        if (h == INT32_MIN) return E_BADDATA;
         const bool topDown = h < 0; if (h < 0) h = -h;
         if (w <= 0 || h <= 0) return E_BADDATA;
         uint32_t rm = 0, gm = 0, bm = 0, am = 0;
@@ -422,6 +462,7 @@ namespace
             if (hs >= 56 || comp == 6) am = (mo + 16 <= size) ? u32(mo + 12) : 0;
         }
         else if (comp != 0) return E_NOTSUP;                       // RLE/JPEG/PNG BMPs: not supported here
+        if ((comp == 3 || comp == 6) && bpp != 16 && bpp != 32) return E_BADDATA;
         if (bpp == 16 && comp == 0) { rm = 0x7C00; gm = 0x03E0; bm = 0x001F; }
         if (bpp == 32 && comp == 0) { rm = 0xFF0000; gm = 0xFF00; bm = 0xFF; }
 
@@ -533,7 +574,7 @@ namespace
     tsize_t TWrite(thandle_t h, tdata_t buf, tsize_t n)
     {
         auto m = static_cast<TiffMem*>(h); if (!m->wv) return 0;
-        if (m->pos + size_t(n) > m->wv->size()) m->wv->resize(m->pos + size_t(n));
+        try { if (m->pos + size_t(n) > m->wv->size()) m->wv->resize(m->pos + size_t(n)); } catch (...) { return -1; }
         std::memcpy(m->wv->data() + m->pos, buf, size_t(n)); m->pos += size_t(n); return n;
     }
     toff_t TSeek(thandle_t h, toff_t off, int whence)
@@ -542,7 +583,7 @@ namespace
         size_t end = m->wv ? m->wv->size() : m->size;
         size_t base = whence == SEEK_SET ? 0 : (whence == SEEK_CUR ? m->pos : end);
         m->pos = base + size_t(off);
-        if (m->wv && m->pos > m->wv->size()) m->wv->resize(m->pos);
+        if (m->wv && m->pos > m->wv->size()) { try { m->wv->resize(m->pos); } catch (...) { return toff_t(-1); } }
         return toff_t(m->pos);
     }
     int TClose(thandle_t) { return 0; }
@@ -592,15 +633,12 @@ namespace
             hr = img.Initialize2D(fmt, w, h, 1, 1);
             if (FAILED(hr)) { TIFFClose(t); return hr; }
             const Image* im = img.GetImage(0, 0, 0);
-            std::vector<uint8_t> line(size_t(TIFFScanlineSize(t)));
-            const size_t bytes = bps / 8;
-            for (uint32_t y = 0; y < h; ++y)
-            {
-                if (TIFFReadScanline(t, line.data(), y, 0) < 0) { TIFFClose(t); img.Release(); return E_BADDATA; }
+            const size_t bytes = bps / 8, pix = size_t(spp) * bytes, scan = size_t(w) * pix;
+            auto convertRow = [&](const uint8_t* line, uint32_t y) {
                 uint8_t* d = im->pixels + size_t(y) * im->rowPitch;
                 for (uint32_t x = 0; x < w; ++x)
                 {
-                    const uint8_t* s = line.data() + size_t(x) * spp * bytes;
+                    const uint8_t* s = line + size_t(x) * pix;
                     uint8_t* o = d + size_t(x) * outC * bytes;
                     if (spp == 2) // gray + alpha -> RGBA
                     {
@@ -616,6 +654,39 @@ namespace
                             else std::memset(o + 3 * bytes, 0xFF, bytes);
                         }
                     }
+                }
+            };
+            auto fail = [&]() { TIFFClose(t); img.Release(); return E_BADDATA; };
+            if (!TIFFIsTiled(t))
+            {
+                if (size_t(TIFFScanlineSize(t)) < scan) return fail();
+                std::vector<uint8_t> line(size_t(TIFFScanlineSize(t)));
+                for (uint32_t y = 0; y < h; ++y)
+                {
+                    if (TIFFReadScanline(t, line.data(), y, 0) < 0) return fail();
+                    convertRow(line.data(), y);
+                }
+            }
+            else
+            {
+                // Tiled TIFF (WIC reads these too; TIFFReadScanline refuses them; review 2026-12-21, F3): read one row of
+                // tiles into a band of whole scanlines, then convert those scanlines.
+                uint32_t tw = 0, tl = 0;
+                TIFFGetField(t, TIFFTAG_TILEWIDTH, &tw); TIFFGetField(t, TIFFTAG_TILELENGTH, &tl);
+                const size_t tileRow = size_t(TIFFTileRowSize(t)), tileSize = size_t(TIFFTileSize(t));
+                if (!tw || !tl || tileRow < size_t(tw) * pix || tileSize < tileRow * tl) return fail();
+                std::vector<uint8_t> tile(tileSize), band(scan * std::min<uint32_t>(tl, h));
+                for (uint32_t ty = 0; ty < h; ty += tl)
+                {
+                    const uint32_t rows = std::min<uint32_t>(tl, h - ty);
+                    for (uint32_t tx = 0; tx < w; tx += tw)
+                    {
+                        if (TIFFReadTile(t, tile.data(), tx, ty, 0, 0) < 0) return fail();
+                        const size_t cols = size_t(std::min<uint32_t>(tw, w - tx)) * pix;
+                        for (uint32_t r = 0; r < rows; ++r)
+                            std::memcpy(band.data() + size_t(r) * scan + size_t(tx) * pix, tile.data() + size_t(r) * tileRow, cols);
+                    }
+                    for (uint32_t r = 0; r < rows; ++r) convertRow(band.data() + size_t(r) * scan, ty + r);
                 }
             }
             TIFFClose(t);
@@ -727,6 +798,7 @@ namespace
 
 // ---------------------------------------------------------------- C ABI
 DXTN_API int32_t dxtn_wic_load(const uint8_t* src, uint64_t size, uint32_t flags, dxtn_meta* meta, void** out)
+try
 {
     ScratchImage s; TexMetadata m{};
     HRESULT hr = Decode(src, size, flags, &m, s);
@@ -738,17 +810,21 @@ DXTN_API int32_t dxtn_wic_load(const uint8_t* src, uint64_t size, uint32_t flags
     }
     return Out(hr, std::move(s), out);
 }
+catch (...) { return HrFromException(); }
 
 DXTN_API int32_t dxtn_wic_metadata(const uint8_t* src, uint64_t size, uint32_t flags, dxtn_meta* meta)
+try
 {
     ScratchImage s; TexMetadata m{};
     HRESULT hr = Decode(src, size, flags, &m, s);
     if (SUCCEEDED(hr)) FromMeta(m, meta);
     return hr;
 }
+catch (...) { return HrFromException(); }
 
 // quality < 0: codec default (JPEG 0.9). Several images: TIFF only (multi-frame), like WIC.
 DXTN_API int32_t dxtn_wic_save(const dxtn_image* imgs, uint64_t n, uint32_t flags, int32_t container, float quality, void** blob)
+try
 {
     *blob = nullptr;
     if (!imgs || !n) return E_INVALIDARG;
@@ -769,3 +845,4 @@ DXTN_API int32_t dxtn_wic_save(const dxtn_image* imgs, uint64_t n, uint32_t flag
     hr = ToBlob(bytes, b);
     return OutBlob(hr, std::move(b), blob);
 }
+catch (...) { return HrFromException(); }
