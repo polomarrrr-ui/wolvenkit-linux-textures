@@ -1,5 +1,5 @@
 diff --git a/WolvenKit.Common/Model/Arguments/ImportArgs.cs b/WolvenKit.Common/Model/Arguments/ImportArgs.cs
-index fcb0c481f..61bf0edbb 100644
+index fcb0c481..5000ad63 100644
 --- a/WolvenKit.Common/Model/Arguments/ImportArgs.cs
 +++ b/WolvenKit.Common/Model/Arguments/ImportArgs.cs
 @@ -96,6 +96,17 @@ namespace WolvenKit.Common.Model.Arguments
@@ -14,7 +14,7 @@ index fcb0c481f..61bf0edbb 100644
 +
 +        [Category("Image Import Settings")]
 +        [Display(Name = "DDS is already flipped")]
-+        [Description("With Keep compressed DDS: the DDS was made from a vertically flipped source, so import doesn't flip it again. Needed for BC6H.")]
++        [Description("With Keep compressed DDS: the DDS was made from a vertically flipped source, so import doesn't flip it again, also when the DDS can't be kept and goes through the normal import. Needed for BC6H.")]
 +        public bool DdsIsFlipped { get; set; } = false;
 +
          public XbmImportArgs()
@@ -22,7 +22,7 @@ index fcb0c481f..61bf0edbb 100644
              Keep = false;
 diff --git a/WolvenKit.Common/RED4/BcBlockFlip.cs b/WolvenKit.Common/RED4/BcBlockFlip.cs
 new file mode 100644
-index 000000000..ce4371fbc
+index 00000000..ce4371fb
 --- /dev/null
 +++ b/WolvenKit.Common/RED4/BcBlockFlip.cs
 @@ -0,0 +1,673 @@
@@ -701,10 +701,10 @@ index 000000000..ce4371fbc
 +}
 diff --git a/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs b/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs
 new file mode 100644
-index 000000000..9eebc99a4
+index 00000000..852a1b44
 --- /dev/null
 +++ b/WolvenKit.Common/RED4/RedImage.DdsPassthrough.cs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,250 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -763,8 +763,8 @@ index 000000000..9eebc99a4
 +                (reencoded, total) = FlipBlocks(scratch, blockFormat!.Value, target);
 +            }
 +
-+            var image = new RedImage(scratch);
-+            scratch = null; // owned by image now
++            using var image = new RedImage(scratch);
++            scratch = null; // owned by image now (GetSetupAndBlob copies the blocks into the blob)
 +            var settings = new RedImageTransformSettings(args.TextureGroup, args.IsGamma, false, args.RawFormat, args.Compression, false, false, args.IsStreamable)
 +            {
 +                KeepBlocks = true
@@ -836,9 +836,22 @@ index 000000000..9eebc99a4
 +            return "the settings premultiply alpha and the DDS isn't marked premultiplied (DX10 alpha mode)";
 +        }
 +
-+        if (md.MipLevels == 1 && args.GenerateMipMaps)
++        if (args.GenerateMipMaps)
 +        {
-+            return "the DDS has no mipmaps and Generate mipMaps is on";
++            // the normal import makes a full chain (down to 1x1): keep the DDS's own levels only when they are a full chain too
++            var fullChain = 1;
++            for (int w = md.Width, h = md.Height; w > 1 || h > 1; w = Math.Max(1, w >> 1), h = Math.Max(1, h >> 1))
++            {
++                fullChain++;
++            }
++            if (md.MipLevels == 1)
++            {
++                return "the DDS has no mipmaps and Generate mipMaps is on";
++            }
++            if (md.MipLevels < fullChain)
++            {
++                return $"the DDS has {md.MipLevels} of {fullChain} mip levels and Generate mipMaps is on";
++            }
 +        }
 +
 +        blockFormat = target switch
@@ -943,7 +956,7 @@ index 000000000..9eebc99a4
 +    }
 +}
 diff --git a/WolvenKit.Common/RED4/RedImage.cs b/WolvenKit.Common/RED4/RedImage.cs
-index 2a5022f34..1b957bcf6 100644
+index 2a5022f3..1b957bcf 100644
 --- a/WolvenKit.Common/RED4/RedImage.cs
 +++ b/WolvenKit.Common/RED4/RedImage.cs
 @@ -584,6 +584,9 @@ public partial class RedImage : IDisposable
@@ -974,7 +987,7 @@ index 2a5022f34..1b957bcf6 100644
          metadata = img.GetMetadata();
  
 diff --git a/WolvenKit.Modkit/RED4/Import.cs b/WolvenKit.Modkit/RED4/Import.cs
-index d2a8b4092..00829aac9 100644
+index d2a8b409..5bcd0ca8 100644
 --- a/WolvenKit.Modkit/RED4/Import.cs
 +++ b/WolvenKit.Modkit/RED4/Import.cs
 @@ -361,7 +361,8 @@ namespace WolvenKit.Modkit.RED4
@@ -987,7 +1000,7 @@ index d2a8b4092..00829aac9 100644
              }
  
              var extension = Path.GetExtension(infilePath);
-@@ -377,6 +378,26 @@ namespace WolvenKit.Modkit.RED4
+@@ -377,6 +378,34 @@ namespace WolvenKit.Modkit.RED4
                  return false;
              }
  
@@ -996,6 +1009,7 @@ index d2a8b4092..00829aac9 100644
 +                .ChangeExtension(ERedExtension.xbm.ToString());
 +
 +            // Local patch 0011: keep a DDS that is already compressed in the target format (no decode, no re-encode)
++            var vFlip = true;
 +            if (args.KeepCompressedDds && string.Equals(extension, ".dds", StringComparison.OrdinalIgnoreCase)
 +                && args.TextureGroup != GpuWrapApieTextureGroup.TEXG_Generic_LUT)
 +            {
@@ -1009,15 +1023,24 @@ index d2a8b4092..00829aac9 100644
 +                    WriteXbm(kept);
 +                    return true;
 +                }
++
++                // The DDS goes through the normal import, but it is still made from a flipped source: don't flip it again.
++                if (args.DdsIsFlipped)
++                {
++                    vFlip = false;
++                    _loggerService.Info($"\"{Path.GetFileName(infilePath)}\": DdsIsFlipped is set, so the normal import doesn't flip it either.");
++                }
 +            }
 +
              var image = RedImage.LoadFromFile(infilePath);
              if (image == null)
              {
-@@ -400,19 +421,20 @@ namespace WolvenKit.Modkit.RED4
+@@ -399,20 +428,21 @@ namespace WolvenKit.Modkit.RED4
+             }
  
              // create resource
-             var bitmap = image.SaveToXBM(args, true);
+-            var bitmap = image.SaveToXBM(args, true);
++            var bitmap = image.SaveToXBM(args, vFlip);
 +            WriteXbm(bitmap);
  
 -            var outpath = new RedRelativePath(rawRelative)

@@ -40,6 +40,50 @@ def pad4(a):
 
 ENC = {'BC1': etcpak.compress_bc1, 'BC3': etcpak.compress_bc3, 'BC4': etcpak.compress_bc4, 'BC5': etcpak.compress_bc5, 'BC7': etcpak.compress_bc7}
 
+# BC7 2-subset partition shapes 62 and 63 (no vertically flipped twin) and their subset-1 anchor pixels
+SHAPES_NO_TWIN = {62: ([0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0], 2), 63: ([0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1], 15)}
+
+def bc7_mode1_block(px, shape):
+    """px: 16 x RGB (0-255). A valid mode-1 block (6-bit endpoints, shared p-bits 0, 3-bit indices) approximating px."""
+    part, anchor1 = SHAPES_NO_TWIN[shape]
+    ep = [[0] * 3 for _ in range(4)]; idx = [0] * 16
+    for sub in (0, 1):
+        pix = [i for i in range(16) if part[i] == sub]
+        lo = [min(px[i][c] for i in pix) >> 2 for c in range(3)]; hi = [max(px[i][c] for i in pix) >> 2 for c in range(3)]
+        q = lambda v: ((v << 1) << 1) | ((v << 1) >> 6)      # 6 bits + p-bit 0 -> 7 bits -> 8 bits
+        e0 = [q(v) for v in lo]; e1 = [q(v) for v in hi]
+        axis = [e1[c] - e0[c] for c in range(3)]; n2 = sum(x * x for x in axis) or 1
+        for i in pix:
+            t = sum((px[i][c] - e0[c]) * axis[c] for c in range(3)) / n2
+            idx[i] = max(0, min(7, int(round(t * 7))))
+        anchor = 0 if sub == 0 else anchor1
+        if idx[anchor] >= 4:   # anchor index must have its top bit clear: swap the endpoints, invert the indices
+            lo, hi = hi, lo
+            for i in pix: idx[i] = 7 - idx[i]
+        ep[2 * sub], ep[2 * sub + 1] = lo, hi
+    bits = 0b10; pos = 2
+    def put(v, n):
+        nonlocal bits, pos
+        bits |= (v & ((1 << n) - 1)) << pos; pos += n
+    put(shape, 6)
+    for c in range(3):
+        for e in range(4): put(ep[e][c], 6)
+    put(0, 1); put(0, 1)
+    for i in range(16): put(idx[i], 2 if i in (0, anchor1) else 3)
+    assert pos == 128
+    return bits.to_bytes(16, 'little')
+
+def bc7_no_twin_dds(path, img):
+    data = []
+    for m in mips(img):
+        p = pad4(m); h, w = p.shape[:2]; out = bytearray()
+        for by in range(0, h, 4):
+            for bx in range(0, w, 4):
+                blk = p[by:by + 4, bx:bx + 4, :3].reshape(16, 3).astype(int).tolist()
+                out += bc7_mode1_block(blk, 62 + ((bx + by) // 4) % 2)
+        data.append(bytes(out))
+    write_dds(path, img.shape[1], img.shape[0], 98, data)
+
 def write_dds(path, w, h, dxgi, levels, alpha_mode=0):
     flags = 0x1 | 0x2 | 0x4 | 0x1000 | (0x20000 if len(levels) > 1 else 0)
     hdr = struct.pack('<4s7I44x', b'DDS ', 124, flags, h, w, len(levels[0]), 0, len(levels))
@@ -48,8 +92,8 @@ def write_dds(path, w, h, dxgi, levels, alpha_mode=0):
     dx10 = struct.pack('<5I', dxgi, 3, 0, 1, alpha_mode)
     open(path, 'wb').write(hdr + pf + caps + dx10 + b''.join(levels))
 
-def etcpak_dds(path, img, fmt, dxgi, nomips=False):
-    lv = [img] if nomips else mips(img)
+def etcpak_dds(path, img, fmt, dxgi, nomips=False, levels=None):
+    lv = [img] if nomips else mips(img)[:levels]
     data = [ENC[fmt](pad4(m).tobytes(), pad4(m).shape[1], pad4(m).shape[0]) for m in lv]
     write_dds(path, img.shape[1], img.shape[0], dxgi, data)
 
@@ -101,7 +145,11 @@ def export(cli, xbm, outdir):
     assert p.returncode == 0 and dds, p.stdout + p.stderr
     return read_dds(os.path.join(outdir, dds[0]))
 
-def check(name, src, fmt, comp, raw, gamma, expect, extra=None, flipped_src=False):
+# mean |error| (0-255) allowed in BC7 blocks the flip had to re-encode with DirectXTex: any count / 50 blocks or more
+# (local run 2026-12-21: 2 noisy blocks 4.3, 1034 smooth blocks 0.24; with rows reversed 12.0 / 6.3)
+RE_MEAN_MAX, RE_MEAN_MAX_MANY = 8.0, 2.0
+
+def check(name, src, fmt, comp, raw, gamma, expect, extra=None, flipped_src=False, min_reencoded=0):
     env = {'XbmImportArgs__Compression': comp, 'XbmImportArgs__RawFormat': raw, 'XbmImportArgs__IsGamma': gamma,
            'XbmImportArgs__KeepCompressedDds': 'true', **(extra or {})}
     rc, log, xbm, dt = run(CLI, src, env, f'{WORK}/{name}/import')
@@ -119,20 +167,33 @@ def check(name, src, fmt, comp, raw, gamma, expect, extra=None, flipped_src=Fals
         ref = f'{WORK}/{name}/ref_decoded.dds'
         subprocess.run([DDSMAKE, src, ref, 'DECODE'], check=True, capture_output=True)
         rdx, refl = read_dds(ref)
-        bad_blocks = 0; maxdiff = 0; indep_max = 0
+        bad_blocks = 0; maxdiff = 0; indep_max = 0; re_err = []; re_err_wrong_rows = []
         for (lw, lh, d), (sw, sh, sd), (rw, rh, rd) in zip(out, srcl, refl):
             a = exported_rgba(dxgi, lw, lh, d).astype(int)
             r = exported_rgba(rdx, rw, rh, rd).astype(int)
             s = decode_src(fmt, sw, sh, sd).astype(int)   # reference 2: independent decoder (rounding may differ by 1)
             if flipped_src: r = r[::-1]; s = s[::-1]
             diff = np.abs(a - r).max(axis=-1)
+            same = np.ones(diff.shape, bool)
             for by in range(0, lh, 4):
                 for bx in range(0, lw, 4):
                     blk = diff[by:by + 4, bx:bx + 4]
-                    if blk.max() > 0: bad_blocks += 1; maxdiff = max(maxdiff, int(blk.max()))
-            indep_max = max(indep_max, int(np.abs(a - s).max()))
+                    if blk.max() > 0:
+                        bad_blocks += 1; maxdiff = max(maxdiff, int(blk.max())); same[by:by + 4, bx:bx + 4] = False
+                        # a re-encoded block: its error, and the error it would have with its rows in the wrong order
+                        ra, rr = a[by:by + 4, bx:bx + 4], r[by:by + 4, bx:bx + 4]
+                        re_err.append(np.abs(ra - rr).mean())
+                        if rr.shape[0] > 1: re_err_wrong_rows.append(np.abs(ra[::-1] - rr).mean())
+            if same.any(): indep_max = max(indep_max, int(np.abs(a - s).max(axis=-1)[same].max()))
         row['blocks_differing'] = bad_blocks; row['max_diff_in_them'] = maxdiff; row['max_diff_vs_independent_decoder'] = indep_max
-        ok = ok and bad_blocks <= allowed and (indep_max <= 1 or allowed > 0)
+        reenc_ok = True
+        if re_err:
+            row['reencoded_mean_err'] = round(float(np.mean(re_err)), 2)
+            row['reencoded_mean_err_if_rows_reversed'] = round(float(np.mean(re_err_wrong_rows)), 2) if re_err_wrong_rows else None
+            reenc_ok = np.mean(re_err) <= RE_MEAN_MAX
+            if len(re_err) >= 50:   # enough blocks to tell the right row order from the wrong one
+                reenc_ok = reenc_ok and np.mean(re_err) <= RE_MEAN_MAX_MANY and np.mean(re_err) < np.mean(re_err_wrong_rows) / 2
+        ok = bool(ok and bad_blocks <= allowed and indep_max <= 1 and reenc_ok and allowed >= min_reencoded)
     if ok and kept and fmt == 'BC6H':
         dxgi, out = export(CLI, xbm, f'{WORK}/{name}/export')
         row['mips_exported'] = len(out)
@@ -155,6 +216,8 @@ etcpak_dds(f'{S}/bc7srgb_etcpak.dds', img, 'BC7', 99)
 etcpak_dds(f'{S}/bc7_nomips_etcpak.dds', img, 'BC7', 98, nomips=True)
 etcpak_dds(f'{S}/bc1_wide_etcpak.dds', make_image(256, 64, 2), 'BC1', 71)
 etcpak_dds(f'{S}/bc1_h12_etcpak.dds', make_image(256, 12, 3), 'BC1', 71)
+etcpak_dds(f'{S}/bc7_3levels_etcpak.dds', img, 'BC7', 98, levels=3)
+bc7_no_twin_dds(f'{S}/bc7_no_twin.dds', make_image(128, 128, 4))
 def dm(out, fmt, *flags):
     subprocess.run([DDSMAKE, f'{S}/color.png', f'{S}/{out}', fmt, *flags], check=True, capture_output=True)
 dm('bc7_dxtex.dds', 'BC7_UNORM'); dm('bc7_dxtex_preflipped.dds', 'BC7_UNORM', '--flip')
@@ -175,12 +238,25 @@ check('bc7_dxtex_preflipped', f'{S}/bc7_dxtex_preflipped.dds', 'BC7', 'TCM_Quali
 check('bc7_nomips_genmips_off', f'{S}/bc7_nomips_etcpak.dds', 'BC7', 'TCM_QualityColor', C, 'false', 'kept', {'XbmImportArgs__GenerateMipMaps': 'false'})
 check('bc6h_preflipped', f'{S}/bc6h_preflipped.dds', 'BC6H', 'TCM_HalfHDR_Unsigned', T, 'false', 'kept', {'XbmImportArgs__DdsIsFlipped': 'true'})
 check('bc3_dxtalpha_premultiplied_dds', f'{S}/bc3_pm.dds', 'BC3', 'TCM_DXTAlpha', C, 'false', 'kept')
+check('bc7_partial_chain_genmips_off', f'{S}/bc7_3levels_etcpak.dds', 'BC7', 'TCM_QualityColor', C, 'false', 'kept', {'XbmImportArgs__GenerateMipMaps': 'false'})
+# every block uses a partition shape with no flipped twin: all of them go through the re-encode path
+check('bc7_all_blocks_reencoded', f'{S}/bc7_no_twin.dds', 'BC7', 'TCM_QualityColor', C, 'false', 'kept', min_reencoded=1000)
 # fallbacks (normal import, with a message)
 check('fallback_bc6h_not_preflipped', f'{S}/bc6h.dds', 'BC6H', 'TCM_HalfHDR_Unsigned', T, 'false', 'reencode')
 check('fallback_bc1_dds_bc7_settings', f'{S}/bc1_etcpak.dds', 'BC1', 'TCM_QualityColor', C, 'false', 'reencode')
 check('fallback_nomips_genmips_on', f'{S}/bc7_nomips_etcpak.dds', 'BC7', 'TCM_QualityColor', C, 'false', 'reencode')
 check('fallback_dxtalpha_not_pm', f'{S}/bc3_etcpak.dds', 'BC3', 'TCM_DXTAlpha', C, 'false', 'reencode')
 check('fallback_height12_mip6', f'{S}/bc1_h12_etcpak.dds', 'BC1', 'TCM_DXTNoAlpha', C, 'false', 'reencode')
+check('fallback_partial_chain_genmips_on', f'{S}/bc7_3levels_etcpak.dds', 'BC7', 'TCM_QualityColor', C, 'false', 'reencode')
+
+# DdsIsFlipped also holds when the DDS can't be kept: the normal import must not flip it a second time
+xbm = check('fallback_preflipped_dds_no_double_flip', f'{S}/bc7_dxtex_preflipped.dds', 'BC7', 'TCM_DXTNoAlpha', C, 'false', 'reencode', {'XbmImportArgs__DdsIsFlipped': 'true'})
+_, o = export(CLI, xbm, f'{WORK}/fallback_preflipped_dds_no_double_flip/export')
+top = exported_rgba(28, *o[0][:2], o[0][2])
+# color.png: red bar (G=0) at the top, G = row gradient (near 255 at the bottom)
+upright = bool(top[:8, :, 0].mean() > 200 and top[:8, :, 1].mean() < 20 and top[-8:, :, 1].mean() > 200)
+results[-1]['upright'] = upright; results[-1]['ok'] = bool(results[-1]['ok'] and upright)
+print(('PASS ' if upright else 'FAIL ') + 'fallback_preflipped_dds_no_double_flip orientation, upright:', upright, flush=True)
 
 # option off: no passthrough, and the xbm is byte-identical to the unpatched build
 for name, src, comp, raw in [('off_bc7_dds', f'{S}/bc7_etcpak.dds', 'TCM_QualityColor', C), ('off_bc1_dds', f'{S}/bc1_etcpak.dds', 'TCM_DXTNoAlpha', C),

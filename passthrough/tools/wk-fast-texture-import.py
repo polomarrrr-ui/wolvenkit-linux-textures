@@ -102,7 +102,7 @@ def main():
             levels = []
             for f in files:
                 lvl_dds = os.path.join(tmp, f[:-4] + '.dds')
-                run([bc7enc, '-q', '-f', os.path.join(tmp, f), lvl_dds], cwd=tmp)
+                run([bc7enc, '-q', '-g', '-f', os.path.join(tmp, f), lvl_dds], cwd=tmp)
                 levels.append(dds_payload(lvl_dds))
             # size of level 0 from its PNG header
             w, h = struct.unpack('>2I', open(os.path.join(tmp, files[0]), 'rb').read()[16:24])
@@ -119,13 +119,18 @@ def main():
                    XbmImportArgs__IsStreamable='false' if a.not_streamable else 'true')
         if a.group:
             env['XbmImportArgs__TextureGroup'] = a.group
-        log = run([cli, 'import', dds, '-o', out], env=env)
+        # import into the temp folder first: the xbm only reaches the output folder when WolvenKit kept the blocks
+        # (an import that fell back to re-encoding is slow, and not what was asked)
+        imp = os.path.join(tmp, 'xbm'); os.makedirs(imp)
+        log = run([cli, 'import', dds, '-o', imp], env=env)
         if a.keep_dds:
             shutil.copy(dds, a.keep_dds)
-    xbm = os.path.join(out, stem + '.xbm')
-    kept = [l for l in log.splitlines() if 'kept the DDS blocks' in l]
-    if not kept or not os.path.exists(xbm):
-        sys.exit(f'WolvenKit did not keep the DDS blocks (is this the patched build?):\n{log}')
+        made = os.path.join(imp, stem + '.xbm')
+        kept = [l for l in log.splitlines() if 'kept the DDS blocks' in l]
+        if not kept or not os.path.exists(made):
+            sys.exit(f'WolvenKit did not keep the DDS blocks (is this the patched build?); nothing written to {out}:\n{log}')
+        xbm = os.path.join(out, stem + '.xbm')
+        shutil.move(made, xbm)
     print(f'{xbm}\n  {kept[0].strip()}\n  encoder {encoder}: {t_enc:.1f} s, total {time.time() - t0:.1f} s')
 
 if __name__ == '__main__':

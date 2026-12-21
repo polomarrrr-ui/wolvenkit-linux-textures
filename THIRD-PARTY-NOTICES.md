@@ -21,3 +21,13 @@ system's `libgomp.so.1` instead.
 
 `managed/DirectXTexNetImpl.Linux/ref/DirectXTexNet.dll` is DirectXTexNet 1.0.3 (https://github.com/deng0/DirectXTexNet, MIT),
 the managed API assembly WolvenKit ships. It is kept here only to compile against.
+
+## Patches and the passthrough tools
+- `patches/*.patch` modify WolvenKit (https://github.com/WolvenKit/WolvenKit, GPL-3.0). The patches carry lines of WolvenKit's
+  own source as diff context, and a WolvenKit built with them is covered by WolvenKit's GPL-3.0.
+- `patches/0011-keep-precompressed-dds.patch` (`BcBlockFlip.cs`) contains the BC7 partition and anchor tables copied from
+  DirectXTex `BC6HBC7.cpp` (Copyright (c) Microsoft Corporation, MIT licence; the same values as the BC7 format specification).
+- `passthrough/tools/wk-fast-texture-import.py` runs, but does not include or ship, bc7enc_rdo
+  (https://github.com/richgel999/bc7enc_rdo, commit b943862: MIT or public domain (Unlicense), at your choice; its optional
+  `bc7e.ispc` is Apache-2.0 and is not used by the build described here).
+- The tests download and use, without shipping, etcpak (Python package, MIT; it wraps the etcpak library, BSD-3-Clause), texture2ddecoder (MIT), NumPy and Pillow.

@@ -38,13 +38,19 @@ for comp, raw, gamma in CASES:
     js_m, jm = to_json(mine); js_r, jr = to_json(ref)
     same_settings = js_m == js_r
     a, b = export_dds(mine, comp + '_wrapper'), export_dds(ref, comp + '_normal')
-    scale = 1.0 if a.dtype == np.float64 and a.max() <= 4 and comp.startswith('TCM_Half') else 1.0
     d = np.abs(a - b); flipped = np.abs(a[::-1] - b)
     upright = d.mean() < flipped.mean() / 4
+    # pixels: BC7 comes from another encoder (bc7enc_rdo) so it may differ a little; every other format uses
+    # WolvenKit's own encoder (DirectXTex) on the same converted image and must match (8-bit: within 1, float: 1e-3)
+    if comp == 'TCM_QualityColor':
+        close = d.mean() <= 1.0 and d.max() <= 16
+    else:
+        close = d.max() <= (1e-3 if comp.startswith('TCM_Half') else 1)
     print(f'{comp}: same xbm settings {same_settings}, mean |wrapper-normal| {d.mean():.4f}, max {d.max():.3f}, '
-          f'(vs upside-down {flipped.mean():.4f}) orientation ok {upright}')
+          f'(vs upside-down {flipped.mean():.4f}) orientation ok {upright}, pixels close {close}')
     if not same_settings:
         import difflib
         print('\n'.join(list(difflib.unified_diff(json.dumps(jr, indent=1, sort_keys=True).splitlines(), json.dumps(jm, indent=1, sort_keys=True).splitlines(), lineterm='', n=0))[:40]))
-    ok_all &= upright
-print('ORIENTATION ALL OK' if ok_all else 'ORIENTATION FAIL')
+    ok_all &= bool(upright and same_settings and close)
+# (the CI step looks for this exact line)
+print('ORIENTATION ALL OK' if ok_all else 'ORIENTATION FAIL (orientation, xbm settings or pixels)')
