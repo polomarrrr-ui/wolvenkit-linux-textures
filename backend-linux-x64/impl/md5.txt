@@ -1,0 +1,1 @@
+b15267e33681fbdd81478dc3702f152f  impl/DirectXTexNetImpl.dll
